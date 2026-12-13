@@ -26,8 +26,12 @@ dotenv.config();
 const app = express();
 const PORT = 3000;
 
-// Body parsing with raw capture for webhooks if needed
-app.use(express.json());
+// Body parsing with raw capture for cryptographic webhook signatures
+app.use(express.json({
+  verify: (req: any, _res, buf) => {
+    req.rawBody = buf;
+  },
+}));
 app.use(express.urlencoded({ extended: true }));
 
 // --- Security Headers Middleware (Fintech Tier-1 Protection) ---
@@ -100,6 +104,11 @@ app.get('/api/checkout/info/:businessId', (req: Request, res: Response) => {
   });
 });
 
+// Gateway Status & Diagnostics
+app.get('/api/gateway/status', (req: Request, res: Response) => {
+  return res.json(paymentGateway.getGatewayStatus());
+});
+
 // Initializes a checkout session (from QR scan or online form)
 app.post('/api/checkout/initialize', async (req: Request, res: Response) => {
   try {
@@ -120,7 +129,19 @@ app.post('/api/checkout/initialize', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Invalid amount. Must be greater than 0.' });
     }
 
-    // Evaluate Risk using Gemini 3.1 Flash-Lite AI or Heuristics
+    const targetEnv: EnvironmentMode = (environment as EnvironmentMode) === 'live' ? 'live' : 'test';
+
+    // In Live Mode: Enforce strict compliance - merchant must be verified and live-enabled
+    if (targetEnv === 'live') {
+      if (business.verificationStatus !== 'verified' || !business.isLiveEnabled) {
+        return res.status(403).json({
+          error: 'Merchant Not Verified for Live Processing',
+          message: `Merchant "${business.companyName}" has not completed live KYC verification. Only Test Mode payments are permitted until account is verified.`,
+        });
+      }
+    }
+
+    // Evaluate Risk using AI or Heuristics
     const riskResult = await evaluateTransactionRisk({
       companyName: business.companyName,
       businessId: business.businessId,
@@ -139,7 +160,7 @@ app.post('/api/checkout/initialize', async (req: Request, res: Response) => {
       customerName,
       customerEmail,
       customerPhone,
-      environment: (environment as EnvironmentMode) || 'test',
+      environment: targetEnv,
       idempotencyKey,
     });
 
@@ -153,6 +174,38 @@ app.post('/api/checkout/initialize', async (req: Request, res: Response) => {
       },
     });
 
+    // Initialize with Payment Provider (Paystack in live mode, sandbox simulator in test mode)
+    const host = req.get('host') || 'localhost:3000';
+    const protocol = req.protocol || 'http';
+    const callbackUrl = `${protocol}://${host}/pay/status/${transaction.reference}`;
+
+    const providerResult = await paymentGateway.initializeTransaction({
+      reference: transaction.reference,
+      amount: numericAmount,
+      email: customerEmail || (customerPhone ? `${customerPhone}@easytranz.internal` : 'customer@easytranz.internal'),
+      currency: currency || 'GHS',
+      callback_url: callbackUrl,
+      channels: channel === 'card' ? ['card'] : ['mobile_money', 'card'],
+      environment: targetEnv,
+      metadata: {
+        businessId: business.businessId,
+        companyName: business.companyName,
+        customerPhone,
+        environment: targetEnv,
+      },
+    });
+
+    if (targetEnv === 'live' && !providerResult.status) {
+      storage.updateTransactionStatus(transaction.reference, 'FAILED', {
+        errorMessage: providerResult.message,
+      });
+      return res.status(400).json({
+        error: 'Payment Initialization Failed',
+        message: providerResult.message,
+        isLive: true,
+      });
+    }
+
     // Dispatch webhook event
     dispatchWebhookEvent('transaction.created', transaction, business.businessId);
 
@@ -160,6 +213,9 @@ app.post('/api/checkout/initialize', async (req: Request, res: Response) => {
       status: 'success',
       transaction: storage.getTransaction(transaction.reference),
       riskAssessment: riskResult,
+      authorization_url: providerResult.data?.authorization_url,
+      access_code: providerResult.data?.access_code,
+      isLive: targetEnv === 'live',
     });
   } catch (error: any) {
     console.error('Checkout initialize error:', error);
@@ -167,7 +223,9 @@ app.post('/api/checkout/initialize', async (req: Request, res: Response) => {
   }
 });
 
-// Processes/Authorizes customer payment (MoMo prompt simulator or Paystack)
+// Processes/Authorizes customer payment
+// In LIVE mode: calls authoritative provider verification and rejects fake updates.
+// In TEST mode: supports simulated USSD prompt confirmation.
 app.post('/api/checkout/process', async (req: Request, res: Response) => {
   try {
     const { reference, pinOrOtp, simulateFailure } = req.body;
@@ -186,7 +244,34 @@ app.post('/api/checkout/process', async (req: Request, res: Response) => {
 
     storage.updateTransactionStatus(reference, 'PROCESSING');
 
-    // Simulate provider authorization
+    // LIVE REAL-MONEY MODE: Authoritative Provider Verification ONLY
+    if (tx.environment === 'live') {
+      const verifyRes = await paymentGateway.verifyTransaction(reference, 'live');
+      if (verifyRes.status && verifyRes.data?.status === 'success') {
+        const successTx = storage.updateTransactionStatus(reference, 'SUCCESSFUL', {
+          providerReference: String(verifyRes.data.id || verifyRes.data.reference || `PAYSTACK-${Date.now()}`),
+        });
+        dispatchWebhookEvent('transaction.successful', successTx, tx.businessId);
+        return res.json({
+          status: 'success',
+          transaction: successTx,
+          message: 'Real-money payment verified and credited.',
+        });
+      } else {
+        const failedTx = storage.updateTransactionStatus(reference, 'FAILED', {
+          errorMessage: verifyRes.message || 'Payment provider rejected or unverified.',
+        });
+        dispatchWebhookEvent('transaction.failed', failedTx, tx.businessId);
+        return res.status(402).json({
+          status: 'failed',
+          transaction: failedTx,
+          error: 'Unverified Payment',
+          message: verifyRes.message || 'Payment could not be verified by payment gateway.',
+        });
+      }
+    }
+
+    // TEST SANDBOX MODE: Controlled Simulation
     if (simulateFailure) {
       const failedTx = storage.updateTransactionStatus(reference, 'FAILED', {
         errorMessage: 'Customer rejected USSD authorization prompt on handset.',
@@ -196,7 +281,7 @@ app.post('/api/checkout/process', async (req: Request, res: Response) => {
     }
 
     const successTx = storage.updateTransactionStatus(reference, 'SUCCESSFUL', {
-      providerReference: `TELCO-AUTH-${Date.now()}`,
+      providerReference: `TELCO-TEST-AUTH-${Date.now()}`,
     });
 
     dispatchWebhookEvent('transaction.successful', successTx, tx.businessId);
@@ -204,10 +289,54 @@ app.post('/api/checkout/process', async (req: Request, res: Response) => {
     return res.json({
       status: 'success',
       transaction: successTx,
-      message: 'Payment completed and authoritative confirmation received.',
+      message: 'Sandbox payment completed and simulated receipt issued.',
     });
   } catch (error: any) {
     console.error('Checkout process error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Authoritative verification endpoint (for live polling or after provider redirect)
+app.post('/api/checkout/verify/:reference', async (req: Request, res: Response) => {
+  try {
+    const { reference } = req.params;
+    const tx = storage.getTransaction(reference);
+    if (!tx) {
+      return res.status(404).json({ error: 'Transaction not found' });
+    }
+
+    if (tx.status === 'SUCCESSFUL') {
+      return res.json({ status: 'success', transaction: tx, message: 'Transaction already completed.' });
+    }
+
+    if (tx.environment === 'live') {
+      const verifyRes = await paymentGateway.verifyTransaction(reference, 'live');
+      if (verifyRes.status && verifyRes.data?.status === 'success') {
+        // Enforce amount match check
+        if (verifyRes.data.amount && verifyRes.data.amount !== tx.amount) {
+          const flagged = storage.updateTransactionStatus(reference, 'FAILED', {
+            errorMessage: 'Amount tampering detected during provider verification',
+          });
+          return res.status(400).json({ status: 'failed', error: 'Amount mismatch', transaction: flagged });
+        }
+
+        const successTx = storage.updateTransactionStatus(reference, 'SUCCESSFUL', {
+          providerReference: String(verifyRes.data.id || verifyRes.data.reference),
+        });
+        dispatchWebhookEvent('transaction.successful', successTx, tx.businessId);
+        return res.json({ status: 'success', transaction: successTx });
+      } else {
+        return res.json({
+          status: 'pending',
+          transaction: tx,
+          message: verifyRes.message || 'Payment awaiting customer approval with provider.',
+        });
+      }
+    } else {
+      return res.json({ status: 'success', transaction: tx });
+    }
+  } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }
 });
@@ -1042,13 +1171,14 @@ app.post('/api/security/run-test-suite', async (req: Request, res: Response) => 
 });
 
 // ==========================================
-// 13. PAYSTACK WEBHOOK LISTENER
+// 13. PAYSTACK WEBHOOK LISTENER & REFUNDS
 // ==========================================
 app.post('/api/paystack/webhook', (req: Request, res: Response) => {
   const signature = req.headers['x-paystack-signature'] as string;
-  const payloadString = JSON.stringify(req.body);
+  const rawBody = (req as any).rawBody || JSON.stringify(req.body);
 
-  if (signature && !paymentGateway.verifyWebhookSignature(payloadString, signature)) {
+  if (signature && !paymentGateway.verifyWebhookSignature(rawBody, signature)) {
+    console.warn('[Webhook] Rejected Paystack webhook due to invalid HMAC signature.');
     return res.status(400).send('Invalid signature');
   }
 
@@ -1056,13 +1186,40 @@ app.post('/api/paystack/webhook', (req: Request, res: Response) => {
   if (event.event === 'charge.success') {
     const ref = event.data?.reference;
     if (ref) {
-      storage.updateTransactionStatus(ref, 'SUCCESSFUL', {
-        providerReference: event.data.id?.toString(),
-      });
+      const existing = storage.getTransaction(ref);
+      if (existing) {
+        // Enforce exact amount matching to prevent parameter tampering
+        const incomingAmount = event.data?.amount;
+        if (incomingAmount && incomingAmount !== existing.amount) {
+          console.error(`[Webhook] Amount mismatch on ${ref}: expected ${existing.amount}, got ${incomingAmount}`);
+          storage.updateTransactionStatus(ref, 'FAILED', {
+            errorMessage: 'Amount mismatch detected in webhook confirmation',
+          });
+          return res.sendStatus(200);
+        }
+
+        storage.updateTransactionStatus(ref, 'SUCCESSFUL', {
+          providerReference: String(event.data.id || event.data.reference || `PAYSTACK-${Date.now()}`),
+        });
+      }
     }
   }
 
   return res.sendStatus(200);
+});
+
+// Refunds administration endpoints
+app.get('/api/admin/refunds', (req: Request, res: Response) => {
+  return res.json(storage.getRefunds());
+});
+
+app.post('/api/admin/refunds/:id/approve', (req: Request, res: Response) => {
+  try {
+    const approved = storage.approveRefund(req.params.id);
+    return res.json({ status: 'success', refund: approved });
+  } catch (err: any) {
+    return res.status(400).json({ error: err.message });
+  }
 });
 
 // ==========================================

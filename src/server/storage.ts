@@ -646,7 +646,7 @@ class StorageEngine {
 
     this.transactions.set(reference, tx);
 
-    // If transaction became SUCCESSFUL and wasn't before, update business balances and dispatch customer receipt SMS
+    // If transaction became SUCCESSFUL and wasn't before, update business balances, post to double-entry ledger, and dispatch SMS
     if (status === 'SUCCESSFUL' && previousStatus !== 'SUCCESSFUL') {
       const business = this.getBusiness(tx.businessId);
       if (business) {
@@ -654,6 +654,21 @@ class StorageEngine {
         business.availableBalance += tx.amount;
         business.updatedAt = new Date().toISOString();
         this.businesses.set(business.businessId, business);
+      }
+
+      // Synchronize to double-entry ledger (Asset Payment Clearing / Liability Merchant Wallet / Revenue Fees)
+      try {
+        const feeAmount = Math.round(tx.amount * 0.015); // Standard 1.5% gateway fee
+        financialLedger.recordPaymentCollection({
+          reference: tx.reference,
+          merchantId: tx.businessId,
+          grossAmount: tx.amount,
+          feeAmount,
+          currency: (tx.currency as 'GHS' | 'USD') || 'GHS',
+          description: `Payment collection for ${tx.reference}`,
+        });
+      } catch (ledgerErr) {
+        console.error('Ledger posting error for transaction:', tx.reference, ledgerErr);
       }
 
       // Dispatch Payment Receipt SMS to customer if mobile phone is provided
@@ -1139,6 +1154,51 @@ class StorageEngine {
       return this.refunds.filter((r) => r.businessId === businessId);
     }
     return this.refunds;
+  }
+
+  public approveRefund(refundId: string): Refund {
+    const refund = this.refunds.find((r) => r.id === refundId);
+    if (!refund) throw new Error('Refund not found');
+    if (refund.status === 'processed') throw new Error('Refund already processed');
+
+    const tx = this.getTransaction(refund.transactionReference);
+    if (!tx) throw new Error('Original transaction not found');
+
+    const business = this.getBusiness(tx.businessId);
+    if (business) {
+      business.availableBalance = Math.max(0, business.availableBalance - refund.amount);
+      business.totalVolume = Math.max(0, business.totalVolume - refund.amount);
+      this.businesses.set(business.businessId, business);
+    }
+
+    refund.status = 'processed';
+    tx.status = 'REFUNDED';
+    this.transactions.set(tx.reference, tx);
+
+    // Ledger reversal
+    const feeAmount = Math.round(refund.amount * 0.015);
+    try {
+      financialLedger.recordRefundReversal({
+        originalEntryId: tx.reference,
+        refundReference: `REF-${refund.id.slice(0, 8).toUpperCase()}`,
+        merchantId: tx.businessId,
+        grossAmount: refund.amount,
+        feeAmount,
+        currency: (tx.currency as 'GHS' | 'USD') || 'GHS',
+        reason: refund.reason,
+      });
+    } catch (err) {
+      console.error('Ledger refund reversal error:', err);
+    }
+
+    this.addAuditLog({
+      actorType: 'admin',
+      actorId: 'system',
+      action: 'REFUND_COMPLETED',
+      details: `Refund of ${(refund.amount / 100).toFixed(2)} GHS completed for ${tx.reference}. Reason: ${refund.reason}`,
+    });
+
+    return refund;
   }
 
   // --- Audit Logs & Stats ---

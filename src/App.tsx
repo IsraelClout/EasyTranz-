@@ -165,6 +165,10 @@ export default function App() {
           <div className="py-6">
             <CustomerCheckout
               businessId={currentBusinessId}
+              environment={environment}
+              onToggleEnvironment={() =>
+                setEnvironment((prev) => (prev === 'test' ? 'live' : 'test'))
+              }
               onNavigateHome={() => setCurrentView('home')}
             />
           </div>

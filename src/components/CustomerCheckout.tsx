@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldCheck,
   Smartphone,
@@ -16,19 +16,33 @@ import {
   XCircle,
   Receipt,
   Sparkles,
+  ExternalLink,
+  Flame,
+  Radio,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { Transaction, PaymentChannel } from '../types/index.ts';
+import { Transaction, PaymentChannel, EnvironmentMode } from '../types/index.ts';
 import { Skeleton } from './common/SkeletonLoader.tsx';
 
 interface Props {
   businessId?: string;
+  environment?: EnvironmentMode;
+  onToggleEnvironment?: () => void;
   onNavigateHome?: () => void;
 }
 
-export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X4', onNavigateHome }) => {
+export const CustomerCheckout: React.FC<Props> = ({
+  businessId = 'ETZ-GH-8F29K7X4',
+  environment: propEnvironment,
+  onToggleEnvironment,
+  onNavigateHome,
+}) => {
   const [business, setBusiness] = useState<any>(null);
   const [loadingBusiness, setLoadingBusiness] = useState(true);
+
+  // Environment state (can be controlled by prop or toggled locally)
+  const [localEnvironment, setLocalEnvironment] = useState<EnvironmentMode>(propEnvironment || 'test');
+  const currentEnv = propEnvironment || localEnvironment;
 
   // Form states
   const [amountInput, setAmountInput] = useState<string>('50');
@@ -40,15 +54,56 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
   // Checkout flow state
   const [isInitializing, setIsInitializing] = useState(false);
   const [activeTransaction, setActiveTransaction] = useState<Transaction | null>(null);
+  const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [showUssdModal, setShowUssdModal] = useState(false);
   const [ussdPin, setUssdPin] = useState('');
   const [isAuthorizing, setIsAuthorizing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Live polling timer ref
+  const pollingRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Sync prop changes
+  useEffect(() => {
+    if (propEnvironment) {
+      setLocalEnvironment(propEnvironment);
+    }
+  }, [propEnvironment]);
+
   // Load business info
   useEffect(() => {
     fetchBusiness();
   }, [businessId]);
+
+  // Polling for live transaction completion
+  useEffect(() => {
+    if (activeTransaction && activeTransaction.environment === 'live' && activeTransaction.status === 'PENDING') {
+      pollingRef.current = setInterval(async () => {
+        try {
+          const res = await fetch(`/api/checkout/verify/${activeTransaction.reference}`, {
+            method: 'POST',
+          });
+          const data = await res.json();
+          if (data.transaction && data.transaction.status === 'SUCCESSFUL') {
+            setActiveTransaction(data.transaction);
+            if (pollingRef.current) clearInterval(pollingRef.current);
+            confetti({
+              particleCount: 80,
+              spread: 70,
+              origin: { y: 0.6 },
+              colors: ['#059669', '#10B981', '#34D399'],
+            });
+          }
+        } catch (e) {
+          console.error('Polling error:', e);
+        }
+      }, 3500);
+
+      return () => {
+        if (pollingRef.current) clearInterval(pollingRef.current);
+      };
+    }
+  }, [activeTransaction]);
 
   const fetchBusiness = async () => {
     setLoadingBusiness(true);
@@ -74,6 +129,15 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
     }
   };
 
+  const toggleMode = () => {
+    if (onToggleEnvironment) {
+      onToggleEnvironment();
+    } else {
+      setLocalEnvironment((prev) => (prev === 'test' ? 'live' : 'test'));
+    }
+    setErrorMsg(null);
+  };
+
   const handleStartPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     const ghs = parseFloat(amountInput);
@@ -85,6 +149,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
     const pesewas = Math.round(ghs * 100);
     setIsInitializing(true);
     setErrorMsg(null);
+    setAuthorizationUrl(null);
 
     try {
       const res = await fetch('/api/checkout/initialize', {
@@ -98,17 +163,27 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
           customerName,
           customerEmail,
           customerPhone,
-          environment: 'test',
+          environment: currentEnv,
         }),
       });
 
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to initialize payment.');
+      if (!res.ok) {
+        throw new Error(data.message || data.error || 'Failed to initialize payment.');
+      }
 
       setActiveTransaction(data.transaction);
-      setShowUssdModal(true);
+
+      if (currentEnv === 'live') {
+        if (data.authorization_url) {
+          setAuthorizationUrl(data.authorization_url);
+        }
+      } else {
+        // Test mode opens interactive USSD prompt modal
+        setShowUssdModal(true);
+      }
     } catch (err: any) {
-      setErrorMsg(err.message || 'Initialization failed.');
+      setErrorMsg(err.message || 'Payment initialization failed.');
     } finally {
       setIsInitializing(false);
     }
@@ -131,7 +206,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
       });
 
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Payment failed');
+      if (!res.ok) throw new Error(data.message || data.error || 'Payment failed');
 
       setActiveTransaction(data.transaction);
       setShowUssdModal(false);
@@ -141,7 +216,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
           particleCount: 80,
           spread: 70,
           origin: { y: 0.6 },
-          colors: ['#2563EB', '#059669', '#10B981'],
+          colors: ['#059669', '#10B981', '#34D399'],
         });
       }
     } catch (err: any) {
@@ -152,7 +227,9 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
   };
 
   const resetCheckout = () => {
+    if (pollingRef.current) clearInterval(pollingRef.current);
     setActiveTransaction(null);
+    setAuthorizationUrl(null);
     setShowUssdModal(false);
     setUssdPin('');
     setErrorMsg(null);
@@ -187,9 +264,11 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
     );
   }
 
+  const isLiveMode = currentEnv === 'live';
+
   return (
     <div className="max-w-md mx-auto my-6 p-4 sm:p-0">
-      {/* Return button */}
+      {/* Top Header & Environment Mode Switcher */}
       <div className="mb-4 flex items-center justify-between text-xs px-1">
         <button
           onClick={onNavigateHome}
@@ -198,12 +277,23 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
           <ArrowLeft className="w-3.5 h-3.5" />
           <span>EasyTranz Gateway</span>
         </button>
-        <span className="text-[11px] text-slate-400 font-mono">
-          Terminal · {business?.businessId}
-        </span>
+
+        {/* Mode Toggle Button */}
+        <button
+          onClick={toggleMode}
+          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold transition-all shadow-sm ${
+            isLiveMode
+              ? 'bg-emerald-600 text-white hover:bg-emerald-700 ring-2 ring-emerald-500/20'
+              : 'bg-amber-100 text-amber-900 dark:bg-amber-950/50 dark:text-amber-300 hover:bg-amber-200'
+          }`}
+          title="Click to toggle between Sandbox Test and Live Real-Money mode"
+        >
+          <span className={`w-2 h-2 rounded-full ${isLiveMode ? 'bg-white animate-pulse' : 'bg-amber-500'}`} />
+          <span>{isLiveMode ? 'LIVE (Real-Money)' : 'TEST (Sandbox)'}</span>
+        </button>
       </div>
 
-      {/* Main Card with high-radius corners & minimal shadow */}
+      {/* Main Checkout Card */}
       <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] overflow-hidden">
         {/* Vantage-style Header */}
         <div className="p-6 pb-4 border-b border-slate-100 dark:border-slate-800/80">
@@ -222,7 +312,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
 
             <div className="flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-1 rounded-full border border-emerald-100 dark:border-emerald-800/40">
               <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Verified</span>
+              <span>Verified Merchant</span>
             </div>
           </div>
 
@@ -235,12 +325,55 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
           </div>
         </div>
 
+        {/* Live / Test Mode Notice */}
+        <div
+          className={`px-6 py-2.5 text-[11px] font-medium flex items-center justify-between border-b ${
+            isLiveMode
+              ? 'bg-emerald-50/70 text-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300 border-emerald-100 dark:border-emerald-900/30'
+              : 'bg-amber-50/70 text-amber-900 dark:bg-amber-950/30 dark:text-amber-300 border-amber-100 dark:border-amber-900/30'
+          }`}
+        >
+          <span className="flex items-center gap-1.5">
+            <Radio className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {isLiveMode
+                ? 'Production Mode: Connected to Bank & Telco Clearing Interconnect'
+                : 'Sandbox Mode: Safe simulation without charging real mobile money'}
+            </span>
+          </span>
+          <button
+            onClick={toggleMode}
+            className="text-[10px] underline font-bold hover:opacity-80 shrink-0 ml-2"
+          >
+            Switch to {isLiveMode ? 'Test' : 'Live'}
+          </button>
+        </div>
+
         {/* Active Payment Form or Result Receipt */}
         {!activeTransaction || activeTransaction.status === 'CREATED' || activeTransaction.status === 'PENDING' ? (
           <form onSubmit={handleStartPayment} className="p-6 space-y-6">
             {errorMsg && (
-              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
-                {errorMsg}
+              <div className="p-3.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 dark:text-red-400 mt-0.5" />
+                  <div className="flex-1">
+                    <p className="font-semibold">{errorMsg}</p>
+                    {isLiveMode && (
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1">
+                        Tip: You can switch to Test Mode to test the full checkout and USSD prompt flow with sandbox simulation.
+                      </p>
+                    )}
+                  </div>
+                </div>
+                {isLiveMode && (
+                  <button
+                    type="button"
+                    onClick={toggleMode}
+                    className="w-full py-1.5 text-xs font-bold rounded-xl bg-amber-600 text-white hover:bg-amber-700 transition-colors"
+                  >
+                    Switch to Test Sandbox Mode
+                  </button>
+                )}
               </div>
             )}
 
@@ -259,7 +392,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                   value={amountInput}
                   onChange={(e) => setAmountInput(e.target.value)}
                   placeholder="0.00"
-                  className="w-48 text-center text-4xl font-extrabold font-mono text-slate-900 dark:text-white bg-transparent focus:outline-none border-b-2 border-slate-200 dark:border-slate-700 focus:border-blue-600 transition-colors"
+                  className="w-48 text-center text-4xl font-extrabold font-mono text-slate-900 dark:text-white bg-transparent focus:outline-none border-b-2 border-slate-200 dark:border-slate-700 focus:border-emerald-600 transition-colors"
                 />
               </div>
 
@@ -282,7 +415,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
               </div>
             </div>
 
-            {/* Payment Channel Selection with Squircles */}
+            {/* Payment Channel Selection */}
             <div>
               <span className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-2.5">
                 Select Payment Channel
@@ -298,12 +431,12 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                       : 'border-slate-100 dark:border-slate-800 bg-[#FBFDFD] dark:bg-slate-800/40 hover:bg-slate-50'
                   }`}
                 >
-                  <div className="w-10 h-10 rounded-2xl bg-yellow-100 dark:bg-yellow-950/60 text-yellow-700 dark:text-yellow-400 flex items-center justify-center shrink-0">
-                    <Smartphone className="w-5 h-5" />
+                  <div className="w-10 h-10 rounded-2xl bg-yellow-400 text-slate-950 font-black flex items-center justify-center text-xs shrink-0 shadow-sm">
+                    MTN
                   </div>
                   <div className="overflow-hidden">
                     <div className="font-bold text-xs text-slate-900 dark:text-white truncate">MTN MoMo</div>
-                    <div className="text-[10px] text-slate-500 truncate">USSD Push</div>
+                    <div className="text-[10px] text-slate-500 truncate">Instant Prompt</div>
                   </div>
                 </button>
 
@@ -317,12 +450,12 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                       : 'border-slate-100 dark:border-slate-800 bg-[#FBFDFD] dark:bg-slate-800/40 hover:bg-slate-50'
                   }`}
                 >
-                  <div className="w-10 h-10 rounded-2xl bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
-                    <Smartphone className="w-5 h-5" />
+                  <div className="w-10 h-10 rounded-2xl bg-red-600 text-white font-bold flex items-center justify-center text-xs shrink-0 shadow-sm">
+                    TC
                   </div>
                   <div className="overflow-hidden">
                     <div className="font-bold text-xs text-slate-900 dark:text-white truncate">Telecel Cash</div>
-                    <div className="text-[10px] text-slate-500 truncate">Vodafone OTP</div>
+                    <div className="text-[10px] text-slate-500 truncate">Voucher / USSD</div>
                   </div>
                 </button>
 
@@ -336,12 +469,12 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                       : 'border-slate-100 dark:border-slate-800 bg-[#FBFDFD] dark:bg-slate-800/40 hover:bg-slate-50'
                   }`}
                 >
-                  <div className="w-10 h-10 rounded-2xl bg-blue-100 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-                    <Smartphone className="w-5 h-5" />
+                  <div className="w-10 h-10 rounded-2xl bg-blue-600 text-white font-bold flex items-center justify-center text-xs shrink-0 shadow-sm">
+                    AT
                   </div>
                   <div className="overflow-hidden">
                     <div className="font-bold text-xs text-slate-900 dark:text-white truncate">AT Money</div>
-                    <div className="text-[10px] text-slate-500 truncate">AirtelTigo Prompt</div>
+                    <div className="text-[10px] text-slate-500 truncate">AirtelTigo</div>
                   </div>
                 </button>
 
@@ -378,7 +511,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                   value={customerPhone}
                   onChange={(e) => setCustomerPhone(e.target.value)}
                   placeholder="0244123456"
-                  className="w-full px-4 py-2.5 text-sm font-mono bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full px-4 py-2.5 text-sm font-mono bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
               </div>
 
@@ -391,7 +524,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
                   placeholder="Kojo Antwi"
-                  className="w-full px-4 py-2.5 text-sm bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full px-4 py-2.5 text-sm bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
               </div>
             </div>
@@ -401,7 +534,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
               <button
                 type="submit"
                 disabled={isInitializing}
-                className="w-full py-3.5 px-6 text-sm font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full transition-all shadow-sm hover:shadow-md flex items-center justify-center gap-2 disabled:opacity-50"
+                className="w-full py-3.5 px-6 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-full transition-all shadow-sm hover:shadow-md flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 {isInitializing ? (
                   <>
@@ -410,12 +543,40 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                   </>
                 ) : (
                   <>
-                    <span>Authorize GH₵{amountInput || '0.00'}</span>
+                    <span>
+                      {isLiveMode ? 'Pay' : 'Authorize Test'} GH₵{amountInput || '0.00'}
+                    </span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
               </button>
             </div>
+
+            {/* Live Mode Provider Redirect Box (if initialized) */}
+            {isLiveMode && activeTransaction && authorizationUrl && (
+              <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/40 space-y-3 animate-fadeIn">
+                <div className="flex items-center gap-2 text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                  <Sparkles className="w-4 h-4 text-emerald-600" />
+                  <span>Real-Money Checkout Ready</span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Transaction ref <code className="font-mono font-bold">{activeTransaction.reference}</code> is initialized. Complete the real payment on Paystack:
+                </p>
+                <a
+                  href={authorizationUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full py-2.5 px-4 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors shadow-sm"
+                >
+                  <span>Open Paystack Checkout</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+                <div className="flex items-center justify-center gap-2 text-[10px] text-slate-400">
+                  <RefreshCw className="w-3 h-3 animate-spin text-emerald-600" />
+                  <span>Awaiting authoritative provider confirmation...</span>
+                </div>
+              </div>
+            )}
 
             <div className="text-center text-[11px] text-slate-400">
               Protected by EasyTranz Instant Payment Infrastructure · 0% fee for buyers
@@ -430,6 +591,12 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                   <CheckCircle2 className="w-8 h-8" />
                 </div>
                 <div>
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200 mb-2">
+                    <ShieldCheck className="w-3 h-3" />
+                    <span>
+                      {activeTransaction.environment === 'live' ? 'LIVE PAYMENT VERIFIED' : 'SANDBOX TEST PASSED'}
+                    </span>
+                  </div>
                   <h3 className="text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">Payment Successful</h3>
                   <p className="text-xs text-slate-500 mt-1">
                     Funds transferred to <span className="font-semibold text-slate-800 dark:text-slate-200">{activeTransaction.companyName}</span>
@@ -460,8 +627,14 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
               </div>
               <div className="flex justify-between items-center text-slate-500">
                 <span>Reference</span>
-                <span className="text-blue-600 dark:text-cyan-400 font-semibold">
+                <span className="text-emerald-600 dark:text-emerald-400 font-semibold truncate max-w-[200px]">
                   {activeTransaction.reference}
+                </span>
+              </div>
+              <div className="flex justify-between items-center text-slate-500">
+                <span>Environment</span>
+                <span className="font-semibold uppercase text-slate-800 dark:text-slate-200">
+                  {activeTransaction.environment}
                 </span>
               </div>
               <div className="flex justify-between items-center text-slate-500">
@@ -470,6 +643,14 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                   {activeTransaction.channel.replace('_', ' ')}
                 </span>
               </div>
+              {activeTransaction.providerReference && (
+                <div className="flex justify-between items-center text-slate-500">
+                  <span>Provider Ref</span>
+                  <span className="truncate max-w-[180px] font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                    {activeTransaction.providerReference}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between items-center text-slate-500">
                 <span>Timestamp</span>
                 <span>{new Date(activeTransaction.updatedAt).toLocaleTimeString()}</span>
@@ -497,7 +678,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
         )}
       </div>
 
-      {/* Interactive Ghana USSD Prompt Simulation Modal */}
+      {/* Interactive Ghana USSD Prompt Simulation Modal (Test Mode Only) */}
       {showUssdModal && activeTransaction && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm animate-in fade-in duration-200">
           <div className="w-full max-w-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-white rounded-3xl border border-slate-100 dark:border-slate-800 shadow-2xl p-6 overflow-hidden">
@@ -510,7 +691,7 @@ export const CustomerCheckout: React.FC<Props> = ({ businessId = 'ETZ-GH-8F29K7X
                   <span className="text-xs font-bold text-slate-900 dark:text-white block">
                     MoMo USSD Prompt
                   </span>
-                  <span className="text-[10px] text-slate-400">Ghana Telco Simulator</span>
+                  <span className="text-[10px] text-slate-400">Ghana Telco Sandbox Simulator</span>
                 </div>
               </div>
             </div>

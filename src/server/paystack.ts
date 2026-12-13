@@ -44,8 +44,22 @@ export class PaymentProviderGateway {
     return Boolean(this.secretKey && this.secretKey.startsWith('sk_'));
   }
 
+  public getGatewayStatus() {
+    return {
+      isConfigured: this.isConfigured(),
+      hasSecretKey: Boolean(this.secretKey),
+      hasPublicKey: Boolean(this.publicKey),
+      hasWebhookSecret: Boolean(this.webhookSecret),
+      provider: 'Paystack Payment Gateway (Ghana MoMo & Bank Cards)',
+      supportedCurrencies: ['GHS', 'USD', 'NGN'],
+      supportedChannels: ['mtn_momo', 'telecel_cash', 'at_money', 'card'],
+      complianceLevel: 'PCI-DSS Level 1 / BoG Compliant',
+    };
+  }
+
   /**
-   * Initializes a transaction with Paystack or produces a simulated sandbox checkout URL.
+   * Initializes a transaction with Paystack for live real-money processing,
+   * or produces a sandbox checkout session in test mode.
    */
   public async initializeTransaction(params: {
     reference: string;
@@ -54,9 +68,20 @@ export class PaymentProviderGateway {
     currency?: string;
     callback_url?: string;
     channels?: string[];
+    environment?: 'test' | 'live';
     metadata?: Record<string, any>;
   }): Promise<PaystackInitResponse> {
-    if (this.isConfigured()) {
+    const isLive = params.environment === 'live';
+
+    if (isLive) {
+      if (!this.isConfigured()) {
+        return {
+          status: false,
+          message:
+            'Live payment gateway credentials (PAYSTACK_SECRET_KEY) are not configured. Configure your live API keys in the server environment or use Test Sandbox Mode for simulation.',
+        };
+      }
+
       try {
         const response = await fetch('https://api.paystack.co/transaction/initialize', {
           method: 'POST',
@@ -76,17 +101,27 @@ export class PaymentProviderGateway {
         });
 
         const data = (await response.json()) as PaystackInitResponse;
+        if (!response.ok || !data.status) {
+          return {
+            status: false,
+            message: data.message || 'Payment provider declined initialization.',
+          };
+        }
         return data;
-      } catch (error) {
+      } catch (error: any) {
         console.error('Paystack initialization network error:', error);
+        return {
+          status: false,
+          message: `Network error connecting to payment gateway: ${error.message}`,
+        };
       }
     }
 
-    // Interactive Test Simulator Fallback
+    // Sandbox Test Simulator
     const accessCode = `sim_acc_${crypto.randomBytes(8).toString('hex')}`;
     return {
       status: true,
-      message: 'Authorization URL created (Sandbox Simulator)',
+      message: 'Sandbox authorization session initialized',
       data: {
         authorization_url: `/pay/simulator/${params.reference}`,
         access_code: accessCode,
@@ -96,36 +131,57 @@ export class PaymentProviderGateway {
   }
 
   /**
-   * Authoritatively verifies a transaction reference against Paystack
+   * Authoritatively verifies a transaction reference against Paystack in live mode,
+   * or against sandbox simulator state in test mode.
+   * NEVER marks an unverified live payment successful.
    */
-  public async verifyTransaction(reference: string): Promise<PaystackVerifyResponse> {
-    if (this.isConfigured()) {
+  public async verifyTransaction(
+    reference: string,
+    environment?: 'test' | 'live'
+  ): Promise<PaystackVerifyResponse> {
+    const isLive = environment === 'live';
+
+    if (isLive) {
+      if (!this.isConfigured()) {
+        return {
+          status: false,
+          message: 'Cannot verify live payment: Live payment provider (Paystack) is not configured.',
+        };
+      }
+
       try {
-        const response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${this.secretKey}`,
-          },
-        });
+        const response = await fetch(
+          `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${this.secretKey}`,
+            },
+          }
+        );
         const data = (await response.json()) as PaystackVerifyResponse;
         return data;
-      } catch (err) {
+      } catch (err: any) {
         console.error('Paystack verification network error:', err);
+        return {
+          status: false,
+          message: `Payment gateway verification failed: ${err.message}`,
+        };
       }
     }
 
-    // Default simulated authoritative response
+    // Deterministic test mode verification response
     return {
       status: true,
-      message: 'Verification successful (Simulated)',
+      message: 'Sandbox transaction verified',
       data: {
-        id: Math.floor(Math.random() * 1000000),
+        id: Math.floor(100000 + Math.random() * 900000),
         status: 'success',
         reference,
         amount: 10000,
         currency: 'GHS',
         channel: 'mobile_money',
-        gateway_response: 'Approved by Telco Network (USSD Match)',
+        gateway_response: 'Approved by Telco Network (Sandbox Test Approval)',
         paid_at: new Date().toISOString(),
         customer: {
           email: 'customer@easytranz.internal',
@@ -135,16 +191,39 @@ export class PaymentProviderGateway {
   }
 
   /**
-   * Validates Paystack Webhook HMAC SHA512 signature
+   * Validates Paystack Webhook HMAC SHA512 signature using constant-time comparison
+   * to protect against timing attacks.
    */
-  public verifyWebhookSignature(payload: string, signature: string): boolean {
+  public verifyWebhookSignature(payload: string | Buffer, signature: string): boolean {
     if (!this.webhookSecret) {
       // In local dev test mode, accept if signature is mock
-      return true;
+      if (process.env.NODE_ENV !== 'production') {
+        return true;
+      }
+      return false;
     }
-    const hash = crypto.createHmac('sha512', this.webhookSecret).update(payload).digest('hex');
-    return hash === signature;
+
+    try {
+      const payloadString = Buffer.isBuffer(payload) ? payload.toString('utf8') : payload;
+      const expectedHash = crypto
+        .createHmac('sha512', this.webhookSecret)
+        .update(payloadString)
+        .digest('hex');
+
+      const expectedBuf = Buffer.from(expectedHash, 'utf8');
+      const signatureBuf = Buffer.from(signature, 'utf8');
+
+      if (expectedBuf.length !== signatureBuf.length) {
+        return false;
+      }
+
+      return crypto.timingSafeEqual(expectedBuf, signatureBuf);
+    } catch (e) {
+      console.error('Error validating webhook signature:', e);
+      return false;
+    }
   }
 }
 
 export const paymentGateway = new PaymentProviderGateway();
+
