@@ -1,0 +1,22 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: 'Plus Jakarta Sans', 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+}
+
+body {
+  font-family: var(--font-sans);
+  background: linear-gradient(180deg, #EDF5F1 0%, #F3F8F5 25%, #F8FAF9 100%);
+  background-attachment: fixed;
+  color: #0F172A;
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+}
+
+.dark body {
+  background: linear-gradient(180deg, #091210 0%, #0C1714 30%, #0F1C18 100%);
+  background-attachment: fixed;
+  color: #F8FAFC;
+}

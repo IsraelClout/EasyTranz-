@@ -1,0 +1,6 @@
+{
+  "name": "EasyTranz - Payment Gateway",
+  "description": "Payments Made Easier. Multi-merchant QR payment processing, customer checkout, developer APIs, and settlement infrastructure for Ghana.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
