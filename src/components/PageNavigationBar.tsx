@@ -7,12 +7,13 @@ import {
   ShieldAlert,
   ChevronRight,
   ExternalLink,
+  Sparkles,
 } from 'lucide-react';
 import { EnvironmentMode } from '../types/index.ts';
 
 interface Props {
-  currentView: 'home' | 'business' | 'developer' | 'checkout' | 'admin';
-  onChangeView: (view: 'home' | 'business' | 'developer' | 'checkout' | 'admin') => void;
+  currentView: 'home' | 'business' | 'developer' | 'checkout' | 'admin' | 'workspace';
+  onChangeView: (view: 'home' | 'business' | 'developer' | 'checkout' | 'admin' | 'workspace') => void;
   environment: EnvironmentMode;
 }
 
@@ -22,7 +23,7 @@ export const PageNavigationBar: React.FC<Props> = ({
   environment,
 }) => {
   const pages: Array<{
-    id: 'home' | 'business' | 'checkout' | 'developer' | 'admin';
+    id: 'home' | 'business' | 'checkout' | 'workspace' | 'developer' | 'admin';
     label: string;
     description: string;
     icon: React.ComponentType<{ className?: string }>;
@@ -44,6 +45,12 @@ export const PageNavigationBar: React.FC<Props> = ({
       label: 'Customer QR Checkout',
       description: 'Live MoMo Payment',
       icon: QrCode,
+    },
+    {
+      id: 'workspace',
+      label: 'Google Workspace',
+      description: 'Docs, Drive, Gmail, Forms',
+      icon: Sparkles,
     },
     {
       id: 'developer',

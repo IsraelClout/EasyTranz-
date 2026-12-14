@@ -13,12 +13,13 @@ import {
   ShieldAlert,
   QrCode,
   Bell,
+  Sparkles,
 } from 'lucide-react';
 import { EnvironmentMode } from '../types/index.ts';
 
 interface Props {
-  currentView: 'home' | 'business' | 'developer' | 'checkout' | 'admin';
-  onChangeView: (view: 'home' | 'business' | 'developer' | 'checkout' | 'admin') => void;
+  currentView: 'home' | 'business' | 'developer' | 'checkout' | 'admin' | 'workspace';
+  onChangeView: (view: 'home' | 'business' | 'developer' | 'checkout' | 'admin' | 'workspace') => void;
   environment: EnvironmentMode;
   onToggleEnvironment: () => void;
   onOpenRegisterBusiness: () => void;
@@ -39,7 +40,7 @@ export const Navbar: React.FC<Props> = ({
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const handleNavClick = (view: 'home' | 'business' | 'developer' | 'checkout' | 'admin') => {
+  const handleNavClick = (view: 'home' | 'business' | 'developer' | 'checkout' | 'admin' | 'workspace') => {
     onChangeView(view);
     setMobileMenuOpen(false);
   };
@@ -90,6 +91,14 @@ export const Navbar: React.FC<Props> = ({
             }`}
           >
             QR Checkout
+          </button>
+          <button
+            onClick={() => handleNavClick('workspace')}
+            className={`hover:text-blue-600 dark:hover:text-cyan-400 transition-colors whitespace-nowrap shrink-0 ${
+              currentView === 'workspace' ? 'text-blue-600 dark:text-cyan-400 font-bold' : ''
+            }`}
+          >
+            Google Workspace
           </button>
           <button
             onClick={() => handleNavClick('developer')}
@@ -221,6 +230,18 @@ export const Navbar: React.FC<Props> = ({
           >
             <QrCode className="w-4 h-4" />
             <span>Customer QR Checkout</span>
+          </button>
+
+          <button
+            onClick={() => handleNavClick('workspace')}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 text-xs font-semibold rounded-xl text-left transition-colors ${
+              currentView === 'workspace'
+                ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-cyan-400'
+                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Sparkles className="w-4 h-4 text-blue-600" />
+            <span>Google Workspace Hub</span>
           </button>
 
           <button
