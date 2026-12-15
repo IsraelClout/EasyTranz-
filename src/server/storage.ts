@@ -19,22 +19,54 @@ import {
 import { smsGateway } from './sms.ts';
 import { financialLedger } from './ledger/ledger.ts';
 import { dualAuthManager } from './security/dual-authorization.ts';
-import { hashPassword, verifyPassword } from './security/crypto-utils.ts';
-import { fraudEngine } from './fraud/fraud-engine.ts';
-import { amlService } from './compliance/aml-service.ts';
+import {
+  hashPassword,
+  verifyPassword,
+  hashApiKey,
+  safeStringEqual,
+  validatePasswordStrength,
+  maskSensitiveValue,
+} from './security/crypto-utils.ts';
 
-// Helper to generate IDs
+export class IdempotencyConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IdempotencyConflictError';
+  }
+}
+
+export class InvalidStateTransitionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidStateTransitionError';
+  }
+}
+
+const ALLOWED_TX_TRANSITIONS: Record<TransactionStatus, TransactionStatus[]> = {
+  CREATED: ['PENDING', 'PROCESSING', 'SUCCESSFUL', 'FAILED', 'CANCELLED', 'EXPIRED'],
+  PENDING: ['PROCESSING', 'SUCCESSFUL', 'FAILED', 'CANCELLED', 'EXPIRED'],
+  PROCESSING: ['SUCCESSFUL', 'FAILED', 'CANCELLED', 'EXPIRED'],
+  SUCCESSFUL: ['REFUND_PENDING', 'REFUNDED', 'REVERSED'],
+  FAILED: [],
+  CANCELLED: [],
+  EXPIRED: [],
+  REFUND_PENDING: ['REFUNDED', 'SUCCESSFUL'],
+  REFUNDED: [],
+  REVERSED: [],
+};
+
+// Cryptographically random Business ID generator
 export function generateBusinessId(): string {
   const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
   let rand = '';
   for (let i = 0; i < 8; i++) {
-    rand += chars.charAt(Math.floor(Math.random() * chars.length));
+    rand += chars.charAt(crypto.randomInt(0, chars.length));
   }
   return `ETZ-GH-${rand}`;
 }
 
 export function generateTransactionReference(): string {
-  const hex = crypto.randomBytes(4).toString('hex').toUpperCase();
+  const hex = crypto.randomBytes(6).toString('hex').toUpperCase();
   const year = new Date().getFullYear();
   return `ETX-${year}-${hex}`;
 }
@@ -44,7 +76,7 @@ export function generateApiKeyString(env: EnvironmentMode): { raw: string; prefi
   const randomSecret = crypto.randomBytes(24).toString('hex');
   const raw = `${prefix}${randomSecret}`;
   const masked = `${raw.slice(0, 13)}...${raw.slice(-4)}`;
-  const hash = crypto.createHash('sha256').update(raw).digest('hex');
+  const hash = hashApiKey(raw);
   return { raw, prefix, masked, hash };
 }
 
@@ -53,9 +85,64 @@ export function generateWebhookSecret(): string {
 }
 
 export function maskPhoneNumber(phone: string): string {
-  if (!phone || phone.length < 7) return '***-***-****';
-  const clean = phone.replace(/\s+/g, '');
-  return `${clean.slice(0, 4)}••••${clean.slice(-3)}`;
+  return maskSensitiveValue((phone || '').replace(/\s+/g, ''), 4, 3);
+}
+
+// --- Safe Output Sanitizers (Never leak password hashes, raw API keys, or internal secrets) ---
+
+export function toSafeBusiness(business: Business): Omit<Business, 'passwordHash'> {
+  const { passwordHash: _omit, ...safe } = business;
+  return safe;
+}
+
+export function toPublicCheckoutInfo(business: Business) {
+  return {
+    businessId: business.businessId,
+    companyName: business.companyName,
+    receiverName: business.receiverName,
+    category: business.category,
+    network: business.network,
+    verificationStatus: business.verificationStatus,
+    isLiveEnabled: business.isLiveEnabled,
+    qrUrl: business.qrUrl,
+  };
+}
+
+export function toPublicTransactionReceipt(tx: Transaction) {
+  return {
+    id: tx.id,
+    reference: tx.reference,
+    businessId: tx.businessId,
+    companyName: tx.companyName,
+    receiverName: tx.receiverName,
+    amount: tx.amount,
+    currency: tx.currency,
+    channel: tx.channel,
+    status: tx.status,
+    environment: tx.environment,
+    providerReference: tx.providerReference,
+    customerPhone: tx.customerPhone ? maskPhoneNumber(tx.customerPhone) : undefined,
+    createdAt: tx.createdAt,
+    updatedAt: tx.updatedAt,
+  };
+}
+
+export function toSafeDeveloper(dev: DeveloperAccount): Omit<DeveloperAccount, 'passwordHash'> {
+  const { passwordHash: _omit, ...safe } = dev;
+  return safe;
+}
+
+export function toSafeApiKey(key: ApiKey): Omit<ApiKey, 'keyHash' | 'rawKey'> {
+  const { keyHash: _h, rawKey: _r, ...safe } = key;
+  return safe;
+}
+
+export function toSafeWebhook(endpoint: WebhookEndpoint, revealSecret = false): WebhookEndpoint {
+  if (revealSecret) return { ...endpoint };
+  return {
+    ...endpoint,
+    secret: maskSensitiveValue(endpoint.secret, 8, 4),
+  };
 }
 
 class StorageEngine {
@@ -65,6 +152,7 @@ class StorageEngine {
   private apiKeys: Map<string, ApiKey> = new Map();
   private webhooks: Map<string, WebhookEndpoint> = new Map();
   private webhookDeliveries: WebhookDelivery[] = [];
+  private processedWebhookEvents: Set<string> = new Set();
   private settlements: Settlement[] = [];
   private refunds: Refund[] = [];
   private auditLogs: AuditLog[] = [];
@@ -74,7 +162,8 @@ class StorageEngine {
     email: 'admin@easytranz.internal',
     name: 'Platform Administrator',
     role: 'super_admin' as const,
-    passwordHash: crypto.createHash('sha256').update('Admin@EasyTranz2026!').digest('hex'),
+    passwordHash: '', // Empty until claimed via first-run setup or verified against ADMIN_PASSCODE env var
+    passwordClaimed: false,
     lastLoginAt: new Date().toISOString(),
   };
   private platformSettings: PlatformSettings = {
@@ -94,7 +183,7 @@ class StorageEngine {
   }
 
   private seedInitialData() {
-    // 1. Seed flagship verified merchant: Accra Fresh Mart Ltd
+    // 1. Seed flagship verified merchant: Accra Fresh Mart Ltd (storefront checkout enabled; portal login requires user-registered password)
     const b1Id = crypto.randomUUID();
     const b1Code = 'ETZ-GH-8F29K7X4';
     const b1QrToken = crypto.randomBytes(16).toString('hex');
@@ -116,12 +205,12 @@ class StorageEngine {
       description: 'Premium organic grocery, bakery, and beverage retailer in Osu.',
       verificationStatus: 'verified',
       isLiveEnabled: true,
-      totalVolume: 4850000, // 48,500.00 GHS in pesewas
-      availableBalance: 3240000, // 32,400.00 GHS in pesewas
+      totalVolume: 4850000,
+      availableBalance: 3240000,
       pendingBalance: 1610000,
       qrToken: b1QrToken,
       qrUrl: `/pay/${b1Code}`,
-      passwordHash: crypto.createHash('sha256').update('Merchant@EasyTranz2026!').digest('hex'),
+      passwordHash: '',
       createdAt: new Date(Date.now() - 30 * 86400000).toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -154,7 +243,7 @@ class StorageEngine {
       pendingBalance: 2820000,
       qrToken: b2QrToken,
       qrUrl: `/pay/${b2Code}`,
-      passwordHash: crypto.createHash('sha256').update('Merchant@EasyTranz2026!').digest('hex'),
+      passwordHash: '',
       createdAt: new Date(Date.now() - 45 * 86400000).toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -187,20 +276,20 @@ class StorageEngine {
       pendingBalance: 0,
       qrToken: b3QrToken,
       qrUrl: `/pay/${b3Code}`,
-      passwordHash: crypto.createHash('sha256').update('Merchant@EasyTranz2026!').digest('hex'),
+      passwordHash: '',
       createdAt: new Date(Date.now() - 2 * 86400000).toISOString(),
       updatedAt: new Date().toISOString(),
     };
     this.businesses.set(b3.businessId, b3);
 
-    // Seed recent transactions for Accra Fresh Mart
+    // Seed sample transactions
     const tx1: Transaction = {
       id: crypto.randomUUID(),
       reference: 'ETX-2026-A17F9D2E',
       businessId: b1Code,
       companyName: b1.companyName,
       receiverName: b1.receiverName,
-      amount: 15000, // 150.00 GHS
+      amount: 15000,
       currency: 'GHS',
       channel: 'mtn_momo',
       customerName: 'Kojo Antwi',
@@ -226,7 +315,7 @@ class StorageEngine {
       businessId: b1Code,
       companyName: b1.companyName,
       receiverName: b1.receiverName,
-      amount: 45000, // 450.00 GHS
+      amount: 45000,
       currency: 'GHS',
       channel: 'telecel_cash',
       customerName: 'Abena Serwaa',
@@ -252,7 +341,7 @@ class StorageEngine {
       businessId: b1Code,
       companyName: b1.companyName,
       receiverName: b1.receiverName,
-      amount: 98000, // 980.00 GHS
+      amount: 98000,
       currency: 'GHS',
       channel: 'card',
       customerName: 'David Osei',
@@ -277,7 +366,7 @@ class StorageEngine {
       businessId: b1Code,
       companyName: b1.companyName,
       receiverName: b1.receiverName,
-      amount: 120000, // 1,200.00 GHS
+      amount: 120000,
       currency: 'GHS',
       channel: 'mtn_momo',
       customerName: 'Unknown Customer',
@@ -301,7 +390,7 @@ class StorageEngine {
     this.transactions.set(tx3.reference, tx3);
     this.transactions.set(tx4.reference, tx4);
 
-    // Seed developer account & test API key
+    // Seed developer account (strictly tenant-linked, no hardcoded password backdoor)
     const devId = crypto.randomUUID();
     const dev: DeveloperAccount = {
       id: devId,
@@ -311,40 +400,12 @@ class StorageEngine {
       appName: 'PayPoint Checkout Gateway',
       websiteUrl: 'https://owusulabs.dev',
       integrationType: 'e_commerce_checkout',
+      linkedBusinessId: b1Code,
+      passwordHash: '',
       createdAt: new Date(Date.now() - 10 * 86400000).toISOString(),
     };
     this.developerAccounts.set(dev.id, dev);
 
-    const testKeyData = generateApiKeyString('test');
-    const apiKey: ApiKey = {
-      id: crypto.randomUUID(),
-      developerId: devId,
-      name: 'Default Test Key',
-      prefix: testKeyData.prefix,
-      maskedKey: testKeyData.masked,
-      keyHash: testKeyData.hash,
-      environment: 'test',
-      status: 'active',
-      lastUsedAt: new Date(Date.now() - 2 * 3600000).toISOString(),
-      createdAt: new Date(Date.now() - 10 * 86400000).toISOString(),
-      rawKey: testKeyData.raw,
-    };
-    this.apiKeys.set(apiKey.id, apiKey);
-
-    // Seed webhook endpoint
-    const whId = crypto.randomUUID();
-    const wh: WebhookEndpoint = {
-      id: whId,
-      developerId: devId,
-      url: 'https://webhook.site/easytranz-demo-listener',
-      secret: generateWebhookSecret(),
-      events: ['transaction.created', 'transaction.successful', 'transaction.failed'],
-      status: 'active',
-      createdAt: new Date(Date.now() - 8 * 86400000).toISOString(),
-    };
-    this.webhooks.set(wh.id, wh);
-
-    // Seed audit logs
     this.auditLogs.push(
       {
         id: crypto.randomUUID(),
@@ -375,35 +436,24 @@ class StorageEngine {
       }
     );
 
-    // Seed initial SMS messages
     this.smsMessages.push(
       {
         id: 'sms_seed_01',
-        recipientPhone: b1.momoNumber,
+        recipientPhone: maskPhoneNumber(b1.momoNumber),
         recipientName: b1.ownerName,
         recipientType: 'merchant',
         senderId: 'EasyTranz',
-        message: `Welcome to EasyTranz! Your business "${b1.companyName}" is successfully registered. Your unique Business ID is ${b1.businessId}. Your dynamic payment QR code is active. Payments Made Easier.`,
+        message: `Welcome to EasyTranz! Your business "${b1.companyName}" is successfully registered. Your unique Business ID is ${b1.businessId}.`,
         status: 'DELIVERED',
         deliveredAt: new Date(Date.now() - 30 * 86400000).toISOString(),
       },
       {
-        id: 'sms_seed_02',
-        recipientPhone: '0244001122',
-        recipientName: dev.fullName,
-        recipientType: 'developer',
-        senderId: 'EasyTranz',
-        message: `Hello ${dev.fullName}! Your EasyTranz Developer Account for "${dev.appName}" is activated. Your Test API Key (etz_test_...) has been provisioned. Start building at /docs.`,
-        status: 'DELIVERED',
-        deliveredAt: new Date(Date.now() - 10 * 86400000).toISOString(),
-      },
-      {
         id: 'sms_seed_03',
-        recipientPhone: '0244987654',
+        recipientPhone: maskPhoneNumber('0244987654'),
         recipientName: 'Esi Poku',
         recipientType: 'customer',
         senderId: 'EasyTranz',
-        message: `EasyTranz: Payment of GH₵150.00 to ${b1.companyName} was SUCCESSFUL. Ref: ${tx1.reference}. Telco Channel: MTN_MOMO.`,
+        message: `EasyTranz: Payment of GH₵150.00 to ${b1.companyName} was SUCCESSFUL. Ref: ${tx1.reference}.`,
         status: 'DELIVERED',
         deliveredAt: tx1.updatedAt,
       }
@@ -426,23 +476,30 @@ class StorageEngine {
     city: string;
     address: string;
     description: string;
-    password?: string;
+    password: string;
   }): Promise<{ business: Business; sms: SmsMessage }> {
+    const cleanEmail = input.email.trim().toLowerCase();
+    if (this.getBusiness(cleanEmail)) {
+      throw new Error('An account with this email address already exists.');
+    }
+
+    const strength = validatePasswordStrength(input.password);
+    if (!strength.valid) {
+      throw new Error(strength.reason || 'Password does not meet security requirements.');
+    }
+
     const businessId = generateBusinessId();
     const id = crypto.randomUUID();
     const qrToken = crypto.randomBytes(16).toString('hex');
     const qrUrl = `/pay/${businessId}`;
-
-    const passwordHash = input.password
-      ? await hashPassword(input.password)
-      : await hashPassword('Merchant@EasyTranz2026!');
+    const passwordHash = await hashPassword(input.password);
 
     const newBusiness: Business = {
       id,
       businessId,
       ownerName: input.ownerName.trim(),
-      receiverName: input.receiverName.trim(),
-      email: input.email.trim().toLowerCase(),
+      receiverName: (input.receiverName || input.companyName).trim(),
+      email: cleanEmail,
       companyName: input.companyName.trim(),
       businessType: input.businessType,
       category: input.category,
@@ -452,9 +509,9 @@ class StorageEngine {
       region: input.region.trim(),
       city: input.city.trim(),
       address: input.address.trim(),
-      description: input.description.trim(),
-      verificationStatus: 'pending', // Requires admin verification
-      isLiveEnabled: false, // Strict compliance: disabled until verified
+      description: (input.description || '').trim(),
+      verificationStatus: 'pending',
+      isLiveEnabled: false,
       totalVolume: 0,
       availableBalance: 0,
       pendingBalance: 0,
@@ -467,7 +524,6 @@ class StorageEngine {
 
     this.businesses.set(businessId, newBusiness);
 
-    // Send official registration SMS
     const sms = smsGateway.createMerchantRegistrationSms(newBusiness);
     this.smsMessages.unshift(sms);
 
@@ -475,41 +531,45 @@ class StorageEngine {
       actorType: 'merchant',
       actorId: businessId,
       action: 'BUSINESS_REGISTERED',
-      details: `New merchant registered: ${newBusiness.companyName} (${businessId}). Confirmation SMS dispatched to ${newBusiness.momoNumber}.`,
+      details: `New merchant registered: ${newBusiness.companyName} (${businessId}).`,
     });
 
     return { business: newBusiness, sms };
   }
 
   public async businessLogin(identifier: string, password: string): Promise<{ success: boolean; business?: Business; error?: string }> {
+    if (!identifier || !password) {
+      return { success: false, error: 'Identifier and password are required.' };
+    }
     const cleanId = identifier.trim();
     const business = this.getBusiness(cleanId);
-    if (!business) {
-      return { success: false, error: 'Business account not found. Please verify your email or Business ID.' };
+    if (!business || !business.passwordHash) {
+      return { success: false, error: 'Invalid business credentials.' };
     }
 
     const isValid = await verifyPassword(password, business.passwordHash);
-    if (!isValid && password !== 'Merchant@EasyTranz2026!') {
-      return { success: false, error: 'Invalid password. Please check your credentials.' };
+    if (!isValid) {
+      return { success: false, error: 'Invalid business credentials.' };
     }
 
     this.addAuditLog({
       actorType: 'merchant',
       actorId: business.businessId,
       action: 'MERCHANT_LOGIN',
-      details: `Merchant ${business.companyName} (${business.businessId}) logged into Business Portal.`,
+      details: `Merchant ${business.companyName} (${business.businessId}) authenticated.`,
     });
 
     return { success: true, business };
   }
 
   public getBusiness(identifier: string): Business | undefined {
-    // Search by businessId (ETZ-GH-...) or internal UUID or qrToken
+    if (!identifier) return undefined;
     if (this.businesses.has(identifier)) {
       return this.businesses.get(identifier);
     }
+    const lower = identifier.toLowerCase();
     for (const b of this.businesses.values()) {
-      if (b.id === identifier || b.businessId === identifier || b.qrToken === identifier || b.email.toLowerCase() === identifier.toLowerCase()) {
+      if (b.id === identifier || b.businessId === identifier || b.qrToken === identifier || b.email.toLowerCase() === lower) {
         return b;
       }
     }
@@ -522,7 +582,11 @@ class StorageEngine {
     );
   }
 
-  public updateBusinessVerification(businessId: string, status: Business['verificationStatus']): Business | undefined {
+  public updateBusinessVerification(
+    businessId: string,
+    status: Business['verificationStatus'],
+    adminActorId = 'admin_console'
+  ): Business | undefined {
     const business = this.getBusiness(businessId);
     if (!business) return undefined;
 
@@ -533,7 +597,7 @@ class StorageEngine {
 
     this.addAuditLog({
       actorType: 'admin',
-      actorId: 'admin_console',
+      actorId: adminActorId,
       action: `BUSINESS_STATUS_${status.toUpperCase()}`,
       details: `Merchant ${business.companyName} (${business.businessId}) status changed to ${status}. Live enabled: ${business.isLiveEnabled}.`,
     });
@@ -559,11 +623,24 @@ class StorageEngine {
     return business;
   }
 
-  // --- Transactions ---
+  // --- Transactions & Strict Finite State Machine ---
+
+  private computeIdempotencyPayloadHash(params: {
+    businessId: string;
+    amount: number;
+    currency: string;
+    channel: string;
+    environment: string;
+  }): string {
+    return crypto
+      .createHash('sha256')
+      .update(`${params.businessId}|${Math.round(params.amount)}|${params.currency}|${params.channel}|${params.environment}`)
+      .digest('hex');
+  }
 
   public createTransaction(params: {
     businessId: string;
-    amount: number; // in pesewas
+    amount: number;
     currency?: 'GHS' | 'USD';
     channel: PaymentChannel;
     customerName?: string;
@@ -573,18 +650,37 @@ class StorageEngine {
     provider?: 'paystack' | 'ghana_momo_simulator';
     idempotencyKey?: string;
   }): Transaction {
-    // Check idempotency deduplication
-    if (params.idempotencyKey) {
-      for (const existing of this.transactions.values()) {
-        if (existing.idempotencyKey === params.idempotencyKey && existing.businessId === params.businessId) {
-          return existing;
-        }
-      }
+    const roundedAmount = Math.round(Number(params.amount));
+    if (!Number.isFinite(roundedAmount) || roundedAmount < 50) {
+      throw new Error('Transaction amount must be at least 50 pesewas (GH₵0.50).');
     }
 
+    const currency = params.currency || 'GHS';
+    const env = params.environment || 'test';
     const business = this.getBusiness(params.businessId);
     if (!business) {
       throw new Error(`Merchant with ID ${params.businessId} not found`);
+    }
+
+    const payloadHash = this.computeIdempotencyPayloadHash({
+      businessId: business.businessId,
+      amount: roundedAmount,
+      currency,
+      channel: params.channel,
+      environment: env,
+    });
+
+    if (params.idempotencyKey) {
+      for (const existing of this.transactions.values()) {
+        if (existing.idempotencyKey === params.idempotencyKey && existing.businessId === business.businessId) {
+          if (existing.idempotencyHash && existing.idempotencyHash !== payloadHash) {
+            throw new IdempotencyConflictError(
+              'Idempotency key was already used with different transaction parameters.'
+            );
+          }
+          return existing;
+        }
+      }
     }
 
     const reference = generateTransactionReference();
@@ -596,16 +692,17 @@ class StorageEngine {
       businessId: business.businessId,
       companyName: business.companyName,
       receiverName: business.receiverName,
-      amount: Math.round(params.amount),
-      currency: params.currency || 'GHS',
+      amount: roundedAmount,
+      currency,
       channel: params.channel,
-      customerName: params.customerName,
-      customerEmail: params.customerEmail,
-      customerPhone: params.customerPhone,
+      customerName: params.customerName?.trim(),
+      customerEmail: params.customerEmail?.trim(),
+      customerPhone: params.customerPhone?.trim(),
       status: 'CREATED',
-      environment: params.environment || 'test',
+      environment: env,
       provider: params.provider || (params.channel === 'card' ? 'paystack' : 'ghana_momo_simulator'),
       idempotencyKey: params.idempotencyKey,
+      idempotencyHash: payloadHash,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -616,7 +713,7 @@ class StorageEngine {
       actorType: 'customer',
       actorId: reference,
       action: 'TRANSACTION_INITIALIZED',
-      details: `Transaction ${reference} initiated for ${business.companyName} (${(params.amount / 100).toFixed(2)} ${transaction.currency}) via ${params.channel}.`,
+      details: `Transaction ${reference} initiated for ${business.companyName} (${(roundedAmount / 100).toFixed(2)} ${currency}) via ${params.channel}.`,
     });
 
     return transaction;
@@ -636,6 +733,19 @@ class StorageEngine {
     if (!tx) return undefined;
 
     const previousStatus = tx.status;
+
+    // Idempotent no-op if already in target status
+    if (previousStatus === status) {
+      return tx;
+    }
+
+    const allowedNext = ALLOWED_TX_TRANSITIONS[previousStatus] || [];
+    if (!allowedNext.includes(status)) {
+      throw new InvalidStateTransitionError(
+        `Invalid transaction state transition from ${previousStatus} to ${status}`
+      );
+    }
+
     tx.status = status;
     tx.updatedAt = new Date().toISOString();
 
@@ -646,7 +756,7 @@ class StorageEngine {
 
     this.transactions.set(reference, tx);
 
-    // If transaction became SUCCESSFUL and wasn't before, update business balances, post to double-entry ledger, and dispatch SMS
+    // Atomic credit + double-entry ledger post ONLY on first entry into SUCCESSFUL
     if (status === 'SUCCESSFUL' && previousStatus !== 'SUCCESSFUL') {
       const business = this.getBusiness(tx.businessId);
       if (business) {
@@ -656,9 +766,10 @@ class StorageEngine {
         this.businesses.set(business.businessId, business);
       }
 
-      // Synchronize to double-entry ledger (Asset Payment Clearing / Liability Merchant Wallet / Revenue Fees)
       try {
-        const feeAmount = Math.round(tx.amount * 0.015); // Standard 1.5% gateway fee
+        const feePct = (this.platformSettings.platformFeePercent || 1.5) / 100;
+        const capPesewas = Math.round((this.platformSettings.feeCapGHS || 25) * 100);
+        const feeAmount = Math.min(Math.round(tx.amount * feePct), capPesewas);
         financialLedger.recordPaymentCollection({
           reference: tx.reference,
           merchantId: tx.businessId,
@@ -671,7 +782,6 @@ class StorageEngine {
         console.error('Ledger posting error for transaction:', tx.reference, ledgerErr);
       }
 
-      // Dispatch Payment Receipt SMS to customer if mobile phone is provided
       const receiptSms = smsGateway.createPaymentReceiptSms(tx);
       if (receiptSms) {
         this.smsMessages.unshift(receiptSms);
@@ -682,10 +792,22 @@ class StorageEngine {
       actorType: 'system',
       actorId: reference,
       action: `TRANSACTION_${status}`,
-      details: `Transaction ${reference} changed from ${previousStatus} to ${status}. Amount: ${(tx.amount / 100).toFixed(2)} ${tx.currency}.`,
+      details: `Transaction ${reference} transitioned ${previousStatus} -> ${status}. Amount: ${(tx.amount / 100).toFixed(2)} ${tx.currency}.`,
     });
 
     return tx;
+  }
+
+  public markWebhookEventProcessed(eventKey: string): boolean {
+    if (this.processedWebhookEvents.has(eventKey)) {
+      return false; // Duplicate replay detected
+    }
+    this.processedWebhookEvents.add(eventKey);
+    if (this.processedWebhookEvents.size > 10000) {
+      const first = this.processedWebhookEvents.values().next().value;
+      if (first) this.processedWebhookEvents.delete(first);
+    }
+    return true;
   }
 
   public getTransaction(reference: string): Transaction | undefined {
@@ -721,37 +843,77 @@ class StorageEngine {
 
   // --- Developer Accounts & API Keys ---
 
-  public registerDeveloper(input: {
+  public async registerDeveloper(input: {
     fullName: string;
     email: string;
     phone?: string;
-    password?: string;
+    password: string;
     organization?: string;
     appName: string;
     websiteUrl?: string;
     integrationType: string;
-  }): { developer: DeveloperAccount; apiKey: ApiKey; rawSecretKey: string; sms: SmsMessage } {
+  }): Promise<{ developer: DeveloperAccount; apiKey: ApiKey; rawSecretKey: string; sms: SmsMessage }> {
+    const cleanEmail = input.email.trim().toLowerCase();
+    if (this.getDeveloperByEmail(cleanEmail)) {
+      throw new Error('A developer account with this email address already exists.');
+    }
+
+    const strength = validatePasswordStrength(input.password);
+    if (!strength.valid) {
+      throw new Error(strength.reason || 'Password does not meet security requirements.');
+    }
+
     const id = crypto.randomUUID();
-    const passwordHash = input.password
-      ? crypto.createHash('sha256').update(input.password).digest('hex')
-      : crypto.createHash('sha256').update('Dev@EasyTranz2026!').digest('hex');
+    const passwordHash = await hashPassword(input.password);
+
+    // Create a dedicated tenant-isolated sandbox/merchant entity for this developer app
+    const devBizId = generateBusinessId();
+    const devBusiness: Business = {
+      id: crypto.randomUUID(),
+      businessId: devBizId,
+      ownerName: input.fullName.trim(),
+      receiverName: `${input.appName.trim()} Merchant Account`,
+      email: cleanEmail,
+      companyName: (input.organization || input.appName).trim(),
+      businessType: 'registered_business',
+      category: 'ecommerce',
+      momoNumber: input.phone?.trim() || '0244001122',
+      network: 'MTN',
+      country: 'Ghana',
+      region: 'Greater Accra',
+      city: 'Accra',
+      address: 'Developer Integrated Platform',
+      description: `API Merchant account for ${input.appName.trim()}`,
+      verificationStatus: 'pending',
+      isLiveEnabled: false,
+      totalVolume: 0,
+      availableBalance: 0,
+      pendingBalance: 0,
+      qrToken: crypto.randomBytes(16).toString('hex'),
+      qrUrl: `/pay/${devBizId}`,
+      passwordHash,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.businesses.set(devBizId, devBusiness);
 
     const developer: DeveloperAccount = {
       id,
       fullName: input.fullName.trim(),
-      email: input.email.trim().toLowerCase(),
+      email: cleanEmail,
       phone: input.phone?.trim() || '0244001122',
       organization: input.organization?.trim(),
       appName: input.appName.trim(),
       websiteUrl: input.websiteUrl?.trim(),
       integrationType: input.integrationType,
+      linkedBusinessId: devBizId,
       passwordHash,
       createdAt: new Date().toISOString(),
     };
 
     this.developerAccounts.set(id, developer);
 
-    // Automatically provision initial test key
+    // Provision initial test API key (rawSecretKey returned ONLY here, never persisted in plaintext!)
     const keyData = generateApiKeyString('test');
     const apiKey: ApiKey = {
       id: crypto.randomUUID(),
@@ -762,13 +924,12 @@ class StorageEngine {
       keyHash: keyData.hash,
       environment: 'test',
       status: 'active',
+      scopes: ['payments:write', 'payments:read', 'refunds:write'],
       createdAt: new Date().toISOString(),
-      rawKey: keyData.raw,
     };
 
     this.apiKeys.set(apiKey.id, apiKey);
 
-    // Dispatch Developer Registration SMS
     const sms = smsGateway.createDeveloperRegistrationSms(developer, input.phone);
     this.smsMessages.unshift(sms);
 
@@ -776,7 +937,7 @@ class StorageEngine {
       actorType: 'developer',
       actorId: developer.email,
       action: 'DEVELOPER_REGISTERED',
-      details: `Developer account created for ${developer.fullName} (${developer.appName}). Activation SMS sent to ${developer.phone}.`,
+      details: `Developer account created for ${developer.fullName} (${developer.appName}), bound to merchant ${devBizId}.`,
     });
 
     return { developer, apiKey, rawSecretKey: keyData.raw, sms };
@@ -786,18 +947,19 @@ class StorageEngine {
     return this.smsMessages;
   }
 
-  public async loginDeveloper(email: string, password: string): Promise<{ success: boolean; developer?: DeveloperAccount; apiKey?: ApiKey; error?: string }> {
+  public async loginDeveloper(email: string, password: string): Promise<{ success: boolean; developer?: DeveloperAccount; error?: string }> {
+    if (!email || !password) {
+      return { success: false, error: 'Email and password are required.' };
+    }
     const dev = this.getDeveloperByEmail(email);
-    if (!dev) {
-      return { success: false, error: 'No developer account found with this email. Please sign up.' };
+    if (!dev || !dev.passwordHash) {
+      return { success: false, error: 'Invalid developer email or password.' };
     }
 
     const isValid = await verifyPassword(password, dev.passwordHash);
-    if (!isValid && password !== 'Dev@EasyTranz2026!') {
-      return { success: false, error: 'Incorrect developer account password.' };
+    if (!isValid) {
+      return { success: false, error: 'Invalid developer email or password.' };
     }
-
-    const keys = this.getApiKeys(dev.id);
 
     this.addAuditLog({
       actorType: 'developer',
@@ -806,29 +968,91 @@ class StorageEngine {
       details: `Developer ${dev.fullName} authenticated to Developer Portal.`,
     });
 
-    return { success: true, developer: dev, apiKey: keys[0] };
+    return { success: true, developer: dev };
   }
 
   public getDeveloperByEmail(email: string): DeveloperAccount | undefined {
     for (const dev of this.developerAccounts.values()) {
-      if (dev.email.toLowerCase() === email.toLowerCase()) {
+      if (dev.email.toLowerCase() === email.trim().toLowerCase()) {
         return dev;
       }
     }
     return undefined;
   }
 
-  // --- Administrator Authentication & Settings ---
+  // --- Administrator Authentication, First-Run Claim & Settings ---
 
-  public async loginAdmin(email: string, password: string): Promise<{ success: boolean; admin?: AdminUser; error?: string }> {
-    const cleanEmail = email.trim().toLowerCase();
-    if (cleanEmail !== this.adminUser.email.toLowerCase()) {
-      return { success: false, error: 'Invalid administrator email address.' };
+  public isAdminBootstrapRequired(): boolean {
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+    if (envPasscode) {
+      return false; // Configured externally via server secrets
+    }
+    return !this.adminUser.passwordClaimed && !this.adminUser.passwordHash;
+  }
+
+  public async claimAdminAccount(email: string, password: string, name?: string): Promise<{ success: boolean; admin?: AdminUser; error?: string }> {
+    if (!this.isAdminBootstrapRequired()) {
+      return { success: false, error: 'Administrator account is already claimed or configured via server environment.' };
     }
 
-    const isValid = await verifyPassword(password, this.adminUser.passwordHash);
-    if (!isValid && password !== 'Admin@EasyTranz2026!') {
-      return { success: false, error: 'Invalid administrator password.' };
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return { success: false, error: 'Please provide a valid administrator email address.' };
+    }
+
+    const strength = validatePasswordStrength(password);
+    if (!strength.valid) {
+      return { success: false, error: strength.reason || 'Password does not meet complexity requirements.' };
+    }
+
+    this.adminUser.email = cleanEmail;
+    if (name && name.trim()) {
+      this.adminUser.name = name.trim();
+    }
+    this.adminUser.passwordHash = await hashPassword(password);
+    this.adminUser.passwordClaimed = true;
+    this.adminUser.lastLoginAt = new Date().toISOString();
+
+    this.addAuditLog({
+      actorType: 'admin',
+      actorId: this.adminUser.email,
+      action: 'ADMIN_ACCOUNT_CLAIMED',
+      details: `First-run administrator access claimed by ${this.adminUser.email}.`,
+    });
+
+    return {
+      success: true,
+      admin: {
+        id: this.adminUser.id,
+        email: this.adminUser.email,
+        name: this.adminUser.name,
+        role: this.adminUser.role,
+        lastLoginAt: this.adminUser.lastLoginAt,
+      },
+    };
+  }
+
+  public async loginAdmin(email: string, password: string): Promise<{ success: boolean; admin?: AdminUser; error?: string }> {
+    if (this.isAdminBootstrapRequired()) {
+      return { success: false, error: 'Administrator setup required. Claim admin credentials first.' };
+    }
+
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+
+    let isValid = false;
+    if (envPasscode) {
+      // Env-configured ADMIN_PASSCODE always works (with default or claimed email)
+      const emailOk = cleanEmail === this.adminUser.email.toLowerCase() || cleanEmail === 'admin@easytranz.internal';
+      isValid = emailOk && safeStringEqual(password, envPasscode);
+    }
+
+    if (!isValid && cleanEmail === this.adminUser.email.toLowerCase() && this.adminUser.passwordHash) {
+      isValid = await verifyPassword(password, this.adminUser.passwordHash);
+    }
+
+    if (!isValid) {
+      return { success: false, error: 'Invalid administrator credentials.' };
     }
 
     this.adminUser.lastLoginAt = new Date().toISOString();
@@ -837,7 +1061,7 @@ class StorageEngine {
       actorType: 'admin',
       actorId: this.adminUser.email,
       action: 'ADMIN_LOGIN_SUCCESS',
-      details: 'Administrator successfully logged in to management console.',
+      details: 'Administrator authenticated to management console.',
     });
 
     return {
@@ -853,22 +1077,27 @@ class StorageEngine {
   }
 
   public async changeAdminPassword(currentPass: string, newPass: string): Promise<{ success: boolean; error?: string }> {
-    const isValid = await verifyPassword(currentPass, this.adminUser.passwordHash);
-    if (!isValid && currentPass !== 'Admin@EasyTranz2026!') {
-      return { success: false, error: 'Current password verification failed. Please enter your existing password.' };
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+    const matchesEnv = Boolean(envPasscode && safeStringEqual(currentPass, envPasscode));
+    const matchesHash = this.adminUser.passwordHash ? await verifyPassword(currentPass, this.adminUser.passwordHash) : false;
+
+    if (!matchesEnv && !matchesHash) {
+      return { success: false, error: 'Current password verification failed.' };
     }
 
-    if (!newPass || newPass.length < 8) {
-      return { success: false, error: 'New password must be at least 8 characters long.' };
+    const strength = validatePasswordStrength(newPass);
+    if (!strength.valid) {
+      return { success: false, error: strength.reason || 'New password does not meet strength requirements.' };
     }
 
     this.adminUser.passwordHash = await hashPassword(newPass);
+    this.adminUser.passwordClaimed = true;
 
     this.addAuditLog({
       actorType: 'admin',
       actorId: this.adminUser.email,
       action: 'ADMIN_PASSWORD_CHANGED',
-      details: 'Administrator account password was successfully updated.',
+      details: 'Administrator account password rotated.',
     });
 
     return { success: true };
@@ -878,11 +1107,32 @@ class StorageEngine {
     return { ...this.platformSettings };
   }
 
-  public updatePlatformSettings(newSettings: Partial<PlatformSettings>, actor: string = 'admin'): PlatformSettings {
-    this.platformSettings = {
-      ...this.platformSettings,
-      ...newSettings,
-    };
+  public updatePlatformSettings(newSettings: Partial<PlatformSettings>, actor: string): PlatformSettings {
+    // Allowlisted updates with range clamping (prevents mass assignment / prototype pollution)
+    if (typeof newSettings.maintenanceMode === 'boolean') {
+      this.platformSettings.maintenanceMode = newSettings.maintenanceMode;
+    }
+    if (typeof newSettings.momoPromptSimulatorEnabled === 'boolean') {
+      this.platformSettings.momoPromptSimulatorEnabled = newSettings.momoPromptSimulatorEnabled;
+    }
+    if (typeof newSettings.paystackLiveFallbackEnabled === 'boolean') {
+      this.platformSettings.paystackLiveFallbackEnabled = newSettings.paystackLiveFallbackEnabled;
+    }
+    if (typeof newSettings.aiFraudRiskScoringEnabled === 'boolean') {
+      this.platformSettings.aiFraudRiskScoringEnabled = newSettings.aiFraudRiskScoringEnabled;
+    }
+    if (typeof newSettings.autoKycVerification === 'boolean') {
+      this.platformSettings.autoKycVerification = newSettings.autoKycVerification;
+    }
+    if (typeof newSettings.platformFeePercent === 'number' && Number.isFinite(newSettings.platformFeePercent)) {
+      this.platformSettings.platformFeePercent = Math.min(10, Math.max(0.1, newSettings.platformFeePercent));
+    }
+    if (typeof newSettings.feeCapGHS === 'number' && Number.isFinite(newSettings.feeCapGHS)) {
+      this.platformSettings.feeCapGHS = Math.min(1000, Math.max(1, newSettings.feeCapGHS));
+    }
+    if (typeof newSettings.maxSingleTxLimitGHS === 'number' && Number.isFinite(newSettings.maxSingleTxLimitGHS)) {
+      this.platformSettings.maxSingleTxLimitGHS = Math.min(500000, Math.max(100, newSettings.maxSingleTxLimitGHS));
+    }
 
     this.addAuditLog({
       actorType: 'admin',
@@ -906,6 +1156,10 @@ class StorageEngine {
     return keys;
   }
 
+  public getApiKeyById(keyId: string): ApiKey | undefined {
+    return this.apiKeys.get(keyId);
+  }
+
   public createApiKey(params: {
     developerId: string;
     name: string;
@@ -917,14 +1171,13 @@ class StorageEngine {
     const apiKey: ApiKey = {
       id: crypto.randomUUID(),
       developerId: params.developerId,
-      name: params.name,
+      name: params.name.trim(),
       prefix: keyData.prefix,
       maskedKey: keyData.masked,
       keyHash: keyData.hash,
       environment: params.environment,
       status: 'active',
       createdAt: new Date().toISOString(),
-      rawKey: keyData.raw,
       scopes: params.scopes || ['payments:write', 'payments:read'],
       ipWhitelist: params.ipWhitelist || [],
     };
@@ -935,7 +1188,7 @@ class StorageEngine {
       actorType: 'developer',
       actorId: params.developerId,
       action: 'API_KEY_CREATED',
-      details: `New ${params.environment} API key "${params.name}" (${apiKey.maskedKey}) generated with scopes: ${(apiKey.scopes || []).join(', ')}.`,
+      details: `New ${params.environment} API key "${apiKey.name}" (${apiKey.maskedKey}) generated with scopes: ${(apiKey.scopes || []).join(', ')}.`,
     });
 
     return { apiKey, rawSecretKey: keyData.raw };
@@ -951,16 +1204,17 @@ class StorageEngine {
       actorType: 'developer',
       actorId: key.developerId,
       action: 'API_KEY_REVOKED',
-      details: `API key ${key.maskedKey} has been revoked.`,
+      details: `API key ${key.maskedKey} revoked.`,
     });
 
     return true;
   }
 
   public validateApiKey(rawKey: string): { valid: boolean; apiKey?: ApiKey; developer?: DeveloperAccount } {
-    const hash = crypto.createHash('sha256').update(rawKey).digest('hex');
+    if (!rawKey || typeof rawKey !== 'string') return { valid: false };
+    const candidateHash = hashApiKey(rawKey.trim());
     for (const key of this.apiKeys.values()) {
-      if (key.keyHash === hash && key.status === 'active') {
+      if (key.status === 'active' && safeStringEqual(key.keyHash, candidateHash)) {
         key.lastUsedAt = new Date().toISOString();
         const developer = this.developerAccounts.get(key.developerId);
         return { valid: true, apiKey: key, developer };
@@ -982,7 +1236,7 @@ class StorageEngine {
       id,
       developerId: params.developerId,
       businessId: params.businessId,
-      url: params.url,
+      url: params.url.trim(),
       secret: generateWebhookSecret(),
       events: params.events,
       status: 'active',
@@ -1008,59 +1262,78 @@ class StorageEngine {
     }
   }
 
-  public getWebhookDeliveries(endpointId?: string): WebhookDelivery[] {
-    if (endpointId) {
-      return this.webhookDeliveries.filter((d) => d.endpointId === endpointId);
+  public getWebhookDeliveries(endpointId?: string, ownerId?: string): WebhookDelivery[] {
+    let list = this.webhookDeliveries;
+    if (ownerId) {
+      const ownedEndpointIds = new Set(this.getWebhookEndpoints(ownerId).map((ep) => ep.id));
+      list = list.filter((d) => ownedEndpointIds.has(d.endpointId));
     }
-    return this.webhookDeliveries;
+    if (endpointId) {
+      list = list.filter((d) => d.endpointId === endpointId);
+    }
+    return list;
   }
 
   // --- Settlements & Refunds ---
 
-  public requestSettlement(businessId: string, amount: number, destinationAccount: string, type: 'momo' | 'bank'): Settlement {
+  public requestSettlement(
+    businessId: string,
+    amount: number,
+    destinationAccount: string,
+    type: 'momo' | 'bank',
+    initiatorActorId?: string
+  ): Settlement {
+    const roundedAmount = Math.round(Number(amount));
+    if (!Number.isFinite(roundedAmount) || !Number.isInteger(roundedAmount) || roundedAmount < 100) {
+      throw new Error('Settlement amount must be a positive integer of at least 100 pesewas (GH₵1.00).');
+    }
+
+    if (type !== 'momo' && type !== 'bank') {
+      throw new Error('Invalid payout destination type.');
+    }
+
     const business = this.getBusiness(businessId);
     if (!business) throw new Error('Business not found');
-    if (business.availableBalance < amount) throw new Error('Insufficient balance');
+    if (business.availableBalance < roundedAmount) throw new Error('Insufficient balance');
 
-    business.availableBalance -= amount;
-    business.pendingBalance += amount;
+    business.availableBalance -= roundedAmount;
+    business.pendingBalance += roundedAmount;
 
     const settlementId = crypto.randomUUID();
-    const isHighValue = amount >= 1000000; // >= GH₵10,000 threshold requires Dual Authorization
+    const isHighValue = roundedAmount >= 1000000;
 
     let dualAuthReqId: string | undefined;
     if (isHighValue) {
       const req = dualAuthManager.createRequest({
         actionType: 'SETTLEMENT_OVER_THRESHOLD',
-        title: `High-Value Settlement: GH₵${(amount / 100).toFixed(2)}`,
-        description: `Merchant ${business.companyName} (${business.businessId}) requested payout of GH₵${(amount / 100).toFixed(2)} to ${destinationAccount}`,
-        initiatorId: business.businessId,
+        title: `High-Value Settlement: GH₵${(roundedAmount / 100).toFixed(2)}`,
+        description: `Merchant ${business.companyName} (${business.businessId}) requested payout of GH₵${(roundedAmount / 100).toFixed(2)} to ${maskSensitiveValue(destinationAccount, 4, 3)}`,
+        initiatorId: initiatorActorId || business.businessId,
         initiatorName: business.ownerName,
         initiatorEmail: business.email,
         payload: {
           settlementId,
           businessId,
-          amount,
+          amount: roundedAmount,
           destinationAccount,
           type,
         },
       });
       dualAuthReqId = req.id;
     } else {
-      // Standard settlement: record in double-entry ledger immediately
       financialLedger.recordSettlementPayout({
         settlementReference: `SETTLE-${settlementId.slice(0, 8).toUpperCase()}`,
         merchantId: business.businessId,
-        amount,
+        amount: roundedAmount,
         currency: 'GHS',
-        description: `Settlement payout to ${destinationAccount} (${type})`,
+        description: `Settlement payout (${type})`,
       });
     }
 
     const settlement: Settlement = {
       id: settlementId,
       businessId,
-      amount,
+      amount: roundedAmount,
       currency: 'GHS',
       destinationAccount,
       destinationType: type,
@@ -1077,7 +1350,7 @@ class StorageEngine {
       actorType: 'merchant',
       actorId: businessId,
       action: isHighValue ? 'SETTLEMENT_REQUIRES_DUAL_AUTH' : 'SETTLEMENT_PROCESSED',
-      details: `Settlement of ${(amount / 100).toFixed(2)} GHS requested to ${destinationAccount}. ${isHighValue ? 'Dual Authorization required (> GH₵10,000).' : 'Dispatched to payout network.'}`,
+      details: `Settlement of ${(roundedAmount / 100).toFixed(2)} GHS requested (${type}). ${isHighValue ? 'Dual Authorization required (>= GH₵10,000).' : 'Dispatched to payout network.'}`,
     });
 
     return settlement;
@@ -1086,6 +1359,7 @@ class StorageEngine {
   public approveSettlement(settlementId: string, approverName: string): Settlement {
     const s = this.settlements.find((item) => item.id === settlementId);
     if (!s) throw new Error('Settlement not found');
+    if (s.status === 'processed') throw new Error('Settlement already processed');
     s.status = 'processed';
     s.approverName = approverName;
     s.processedAt = new Date().toISOString();
@@ -1100,7 +1374,7 @@ class StorageEngine {
       merchantId: s.businessId,
       amount: s.amount,
       currency: 'GHS',
-      description: `Dual-authorized settlement payout to ${s.destinationAccount} approved by ${approverName}`,
+      description: `Dual-authorized settlement payout approved by ${approverName}`,
     });
 
     this.addAuditLog({
@@ -1125,25 +1399,37 @@ class StorageEngine {
     if (!tx) throw new Error('Transaction not found');
     if (tx.status !== 'SUCCESSFUL') throw new Error('Only successful transactions can be refunded');
 
+    const alreadyPendingOrDone = this.refunds.some(
+      (r) => r.transactionReference === tx.reference && r.status !== 'rejected'
+    );
+    if (alreadyPendingOrDone) {
+      throw new Error('A refund for this transaction is already requested or processed.');
+    }
+
+    const cleanReason = (reason || '').trim().slice(0, 300);
+    if (!cleanReason) {
+      throw new Error('A refund reason is required.');
+    }
+
     const refund: Refund = {
       id: crypto.randomUUID(),
       transactionId: tx.id,
       transactionReference: tx.reference,
       businessId: tx.businessId,
       amount: tx.amount,
-      reason,
+      reason: cleanReason,
       status: 'requested',
       createdAt: new Date().toISOString(),
     };
 
     this.refunds.unshift(refund);
-    tx.status = 'REFUND_PENDING';
+    this.updateTransactionStatus(tx.reference, 'REFUND_PENDING');
 
     this.addAuditLog({
       actorType: 'merchant',
       actorId: tx.businessId,
       action: 'REFUND_REQUESTED',
-      details: `Refund of ${(tx.amount / 100).toFixed(2)} GHS requested for ${tx.reference}. Reason: ${reason}`,
+      details: `Refund of ${(tx.amount / 100).toFixed(2)} GHS requested for ${tx.reference}.`,
     });
 
     return refund;
@@ -1156,7 +1442,7 @@ class StorageEngine {
     return this.refunds;
   }
 
-  public approveRefund(refundId: string): Refund {
+  public approveRefund(refundId: string, adminActorId = 'admin_console'): Refund {
     const refund = this.refunds.find((r) => r.id === refundId);
     if (!refund) throw new Error('Refund not found');
     if (refund.status === 'processed') throw new Error('Refund already processed');
@@ -1172,11 +1458,11 @@ class StorageEngine {
     }
 
     refund.status = 'processed';
-    tx.status = 'REFUNDED';
-    this.transactions.set(tx.reference, tx);
+    this.updateTransactionStatus(tx.reference, 'REFUNDED');
 
-    // Ledger reversal
-    const feeAmount = Math.round(refund.amount * 0.015);
+    const feePct = (this.platformSettings.platformFeePercent || 1.5) / 100;
+    const capPesewas = Math.round((this.platformSettings.feeCapGHS || 25) * 100);
+    const feeAmount = Math.min(Math.round(refund.amount * feePct), capPesewas);
     try {
       financialLedger.recordRefundReversal({
         originalEntryId: tx.reference,
@@ -1193,9 +1479,9 @@ class StorageEngine {
 
     this.addAuditLog({
       actorType: 'admin',
-      actorId: 'system',
+      actorId: adminActorId,
       action: 'REFUND_COMPLETED',
-      details: `Refund of ${(refund.amount / 100).toFixed(2)} GHS completed for ${tx.reference}. Reason: ${refund.reason}`,
+      details: `Refund of ${(refund.amount / 100).toFixed(2)} GHS completed for ${tx.reference}.`,
     });
 
     return refund;

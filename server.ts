@@ -1,16 +1,28 @@
 import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
-import { storage } from './src/server/storage.ts';
+import {
+  storage,
+  IdempotencyConflictError,
+  InvalidStateTransitionError,
+  toSafeBusiness,
+  toPublicCheckoutInfo,
+  toPublicTransactionReceipt,
+  toSafeDeveloper,
+  toSafeApiKey,
+  toSafeWebhook,
+} from './src/server/storage.ts';
 import { evaluateTransactionRisk, generateDisputeAssistantInsight } from './src/server/ai-fraud.ts';
 import { paymentGateway } from './src/server/paystack.ts';
 import { dispatchWebhookEvent } from './src/server/webhooks.ts';
-import { PaymentChannel, EnvironmentMode } from './src/types/index.ts';
+import { PaymentChannel, EnvironmentMode, AuthSession, ApiKey, DeveloperAccount } from './src/types/index.ts';
 import { rateLimiter } from './src/server/security/rate-limiter.ts';
-import { sessionManager } from './src/server/security/session-manager.ts';
+import { sessionManager, UserRole } from './src/server/security/session-manager.ts';
 import { mfaService } from './src/server/security/mfa-service.ts';
 import { dualAuthManager } from './src/server/security/dual-authorization.ts';
+import { validateExternalUrlAsync } from './src/server/security/crypto-utils.ts';
 import { financialLedger } from './src/server/ledger/ledger.ts';
 import { fraudEngine } from './src/server/fraud/fraud-engine.ts';
 import { amlService } from './src/server/compliance/aml-service.ts';
@@ -20,21 +32,34 @@ import { distributedRateLimiter } from './src/server/security/distributed-rate-l
 import { circuitBreakers } from './src/server/infrastructure/circuit-breaker.ts';
 import { unifiedNotifier } from './src/server/notifications/unified-notifier.ts';
 import { runEnterpriseLoadSuite } from './src/test/load-test.ts';
+import { requireAuth as requireFirebaseAuth, AuthRequest } from './src/middleware/auth.ts';
+import { getOrCreateUser, recordWorkspaceDocument, listWorkspaceDocuments } from './src/db/users.ts';
 
 dotenv.config();
 
 const app = express();
 const PORT = 3000;
 
-// Body parsing with raw capture for cryptographic webhook signatures
-app.use(express.json({
-  verify: (req: any, _res, buf) => {
-    req.rawBody = buf;
-  },
-}));
-app.use(express.urlencoded({ extended: true }));
+// Trust first reverse-proxy hop (Cloud Run / Nginx) for accurate req.ip without trusting arbitrary spoofed headers
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 
-// --- Security Headers Middleware (Fintech Tier-1 Protection) ---
+function getClientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || '127.0.0.1';
+}
+
+// Strict payload size caps + raw body capture for HMAC webhook signature validation
+app.use(
+  express.json({
+    limit: '512kb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
+app.use(express.urlencoded({ extended: true, limit: '256kb' }));
+
+// --- Security Headers & Strict CORS Policy ---
 app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
@@ -42,8 +67,54 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  
-  // Cache Control: Prevent caching sensitive financial records
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline' https://apis.google.com https://accounts.google.com https://www.gstatic.com",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' https://fonts.gstatic.com data:",
+      "img-src 'self' data: https: blob:",
+      "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://api.paystack.co",
+      "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://checkout.paystack.com",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "frame-ancestors 'self'",
+    ].join('; ')
+  );
+
+  // Strict origin allowlist validation for browser-facing API endpoints (no wildcard CORS on authenticated APIs)
+  const origin = req.headers.origin;
+  const hostHeader = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
+  const configuredAppUrl = process.env.APP_URL;
+
+  if (origin && (req.path.startsWith('/api/') || req.path.startsWith('/v1/'))) {
+    try {
+      const originUrl = new URL(origin);
+      const isSameHost = originUrl.host === hostHeader;
+      const isConfiguredApp = configuredAppUrl ? origin === configuredAppUrl.replace(/\/$/, '') : false;
+      const isLocalhost = originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1';
+
+      if (isSameHost || isConfiguredApp || (process.env.NODE_ENV !== 'production' && isLocalhost)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Idempotency-Key, Idempotency-Key');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      } else if (req.path.startsWith('/api/')) {
+        return res.status(403).json({ error: 'CORS Policy Rejection: Untrusted origin.' });
+      }
+    } catch {
+      if (req.path.startsWith('/api/')) {
+        return res.status(403).json({ error: 'Malformed Origin header.' });
+      }
+    }
+  }
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+
+  // Prevent caching sensitive financial records
   if (req.path.startsWith('/api/') || req.path.startsWith('/v1/')) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
@@ -52,71 +123,198 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// --- Middleware: Developer API Key Authentication for /v1 routes ---
-function authenticateApiKey(req: Request, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({
-      error: 'Unauthorized',
-      message: 'Missing or malformed Authorization header. Expected Bearer <api_key>',
-    });
-  }
+// --- Distributed Rate Limiter Middleware Factory ---
+function applyRateLimit(policyName: 'API_MERCHANT' | 'AUTH_ATTEMPTS' | 'CHECKOUT_INIT' | 'WEBHOOK_DELIVERY') {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const ip = getClientIp(req);
+      const result = await distributedRateLimiter.checkLimit('IP', ip, policyName);
+      if (!result.allowed) {
+        res.setHeader('Retry-After', String(result.retryAfterSec || 60));
+        return res.status(429).json({
+          error: 'Too Many Requests',
+          message: 'Rate limit exceeded. Please wait before retrying.',
+          retryAfterSec: result.retryAfterSec || 60,
+        });
+      }
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
 
-  const rawKey = authHeader.split('Bearer ')[1].trim();
-  const validation = storage.validateApiKey(rawKey);
+// --- Portal Session AuthN & RBAC Middleware ---
+interface PortalRequest extends Request {
+  authSession?: AuthSession;
+  apiKey?: ApiKey;
+  developer?: DeveloperAccount;
+  rawBody?: Buffer;
+}
 
-  if (!validation.valid || !validation.apiKey) {
-    return res.status(401).json({
-      error: 'Invalid API Key',
-      message: 'The provided API key is invalid, inactive, or revoked.',
-    });
-  }
+// Short-lived MFA pre-auth tokens (never grants portal access before completing MFA verification)
+interface PendingMfaState {
+  userId: string;
+  userType: UserRole;
+  email: string;
+  ipAddress: string;
+  userAgent: string;
+  expiresAt: number;
+}
+const pendingMfaChallenges = new Map<string, PendingMfaState>();
 
-  (req as any).apiKey = validation.apiKey;
-  (req as any).developer = validation.developer;
-  next();
+function createPendingMfaToken(state: Omit<PendingMfaState, 'expiresAt'>): string {
+  const token = `mfa_pending_${crypto.randomBytes(24).toString('hex')}`;
+  pendingMfaChallenges.set(token, { ...state, expiresAt: Date.now() + 5 * 60 * 1000 });
+  return token;
+}
+
+function requirePortalSession(allowedRoles: UserRole[], options?: { skipMfaCheck?: boolean }) {
+  return (req: PortalRequest, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({
+        error: 'Authentication Required',
+        message: 'Missing Authorization Bearer session token.',
+      });
+    }
+
+    const token = authHeader.slice(7).trim();
+    const session = sessionManager.validateSession(token);
+    if (!session) {
+      return res.status(401).json({
+        error: 'Invalid or Expired Session',
+        message: 'Your session is invalid or has expired. Please sign in again.',
+      });
+    }
+
+    if (!allowedRoles.includes(session.userType)) {
+      return res.status(403).json({
+        error: 'Forbidden',
+        message: 'You do not have permission to access this resource.',
+      });
+    }
+
+    if (!options?.skipMfaCheck && mfaService.isMfaEnabled(session.userId) && !session.mfaVerified) {
+      return res.status(403).json({
+        error: 'MFA Verification Required',
+        code: 'MFA_REQUIRED',
+        message: 'Two-factor authentication step-up verification is required.',
+      });
+    }
+
+    req.authSession = session;
+    next();
+  };
+}
+
+function isOwnerOrAdmin(req: PortalRequest, targetOwnerId: string): boolean {
+  const session = req.authSession;
+  if (!session) return false;
+  if (session.userType === 'admin') return true;
+  return session.userId === targetOwnerId;
+}
+
+// --- Developer API Key Authentication for /v1 routes (with Scope + IP Whitelist checks) ---
+function authenticateApiKey(requiredScope?: string) {
+  return (req: PortalRequest, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({
+        error: 'Unauthorized',
+        message: 'Missing or malformed Authorization header. Expected Bearer <api_key>',
+      });
+    }
+
+    const rawKey = authHeader.slice(7).trim();
+    const validation = storage.validateApiKey(rawKey);
+
+    if (!validation.valid || !validation.apiKey || !validation.developer) {
+      return res.status(401).json({
+        error: 'Invalid API Key',
+        message: 'The provided API key is invalid, inactive, or revoked.',
+      });
+    }
+
+    const apiKey = validation.apiKey;
+    const clientIp = getClientIp(req);
+
+    // Enforce IP Whitelist if configured on the key
+    if (Array.isArray(apiKey.ipWhitelist) && apiKey.ipWhitelist.length > 0) {
+      const normalizedIp = clientIp.replace(/^::ffff:/, '');
+      const allowed = apiKey.ipWhitelist.some((ip) => ip === clientIp || ip === normalizedIp);
+      if (!allowed) {
+        return res.status(403).json({
+          error: 'IP Address Forbidden',
+          message: 'Request origin IP is not authorized on this API key allowlist.',
+        });
+      }
+    }
+
+    // Enforce least-privilege scope
+    if (requiredScope) {
+      const keyScopes = apiKey.scopes || ['payments:write', 'payments:read'];
+      if (!keyScopes.includes(requiredScope) && !keyScopes.includes('*')) {
+        return res.status(403).json({
+          error: 'Insufficient Scope',
+          message: `API key lacks required permission scope: ${requiredScope}`,
+        });
+      }
+    }
+
+    req.apiKey = apiKey;
+    req.developer = validation.developer;
+    next();
+  };
 }
 
 // ==========================================
 // 1. PUBLIC CHECKOUT & CUSTOMER QR API
 // ==========================================
 
-// Publicly retrieves business information for QR checkout (safe masked data)
-app.get('/api/checkout/info/:businessId', (req: Request, res: Response) => {
-  const { businessId } = req.params;
-  const business = storage.getBusiness(businessId);
-
-  if (!business) {
-    return res.status(404).json({ error: 'Merchant not found', message: `No active merchant matching ID ${businessId}` });
-  }
-
+// Safe public platform display configuration
+app.get('/api/settings', (_req: Request, res: Response) => {
+  const s = storage.getPlatformSettings();
   return res.json({
-    businessId: business.businessId,
-    companyName: business.companyName,
-    receiverName: business.receiverName,
-    category: business.category,
-    network: business.network,
-    city: business.city,
-    country: business.country,
-    verificationStatus: business.verificationStatus,
-    isLiveEnabled: business.isLiveEnabled,
-    qrUrl: business.qrUrl,
+    maintenanceMode: s.maintenanceMode,
+    momoPromptSimulatorEnabled: s.momoPromptSimulatorEnabled,
+    paystackLiveFallbackEnabled: s.paystackLiveFallbackEnabled,
+    supportedCurrencies: s.supportedCurrencies,
   });
 });
 
-// Gateway Status & Diagnostics
-app.get('/api/gateway/status', (req: Request, res: Response) => {
+// Publicly retrieves strictly non-sensitive business storefront metadata for QR checkout
+app.get('/api/checkout/info/:businessId', (req: Request, res: Response) => {
+  const business = storage.getBusiness(req.params.businessId);
+  if (!business) {
+    return res.status(404).json({ error: 'Merchant not found' });
+  }
+  return res.json(toPublicCheckoutInfo(business));
+});
+
+// Gateway Status & Diagnostics (strictly boolean capability flags, no keys)
+app.get('/api/gateway/status', (_req: Request, res: Response) => {
   return res.json(paymentGateway.getGatewayStatus());
 });
 
 // Initializes a checkout session (from QR scan or online form)
-app.post('/api/checkout/initialize', async (req: Request, res: Response) => {
+app.post('/api/checkout/initialize', applyRateLimit('CHECKOUT_INIT'), async (req: Request, res: Response) => {
   try {
-    const { businessId, amount, currency, customerName, customerEmail, customerPhone, channel, environment } = req.body;
-    const idempotencyKey = (req.headers['idempotency-key'] || req.headers['x-idempotency-key'] || req.body.idempotencyKey) as string | undefined;
+    const settings = storage.getPlatformSettings();
+    if (settings.maintenanceMode) {
+      return res.status(503).json({
+        error: 'Gateway Maintenance',
+        message: 'EasyTranz checkout is temporarily paused for scheduled maintenance.',
+      });
+    }
 
-    if (!businessId) {
-      return res.status(400).json({ error: 'Missing businessId' });
+    const { businessId, amount, currency, customerName, customerEmail, customerPhone, channel, environment } = req.body || {};
+    const idempotencyKey = (req.headers['idempotency-key'] || req.headers['x-idempotency-key'] || req.body?.idempotencyKey) as
+      | string
+      | undefined;
+
+    if (!businessId || typeof businessId !== 'string') {
+      return res.status(400).json({ error: 'Missing or invalid businessId' });
     }
 
     const business = storage.getBusiness(businessId);
@@ -124,73 +322,86 @@ app.post('/api/checkout/initialize', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Business not found' });
     }
 
-    const numericAmount = Math.round(Number(amount) || 0);
-    if (numericAmount <= 0) {
-      return res.status(400).json({ error: 'Invalid amount. Must be greater than 0.' });
+    const numericAmount = Math.round(Number(amount));
+    if (!Number.isFinite(numericAmount) || numericAmount < 50) {
+      return res.status(400).json({ error: 'Invalid amount. Must be at least 50 pesewas (GH₵0.50).' });
     }
 
-    const targetEnv: EnvironmentMode = (environment as EnvironmentMode) === 'live' ? 'live' : 'test';
+    const maxAllowedPesewas = Math.round(settings.maxSingleTxLimitGHS * 100);
+    if (numericAmount > maxAllowedPesewas) {
+      return res.status(400).json({
+        error: 'Amount Exceeds Limit',
+        message: `Maximum single transaction limit is GH₵${settings.maxSingleTxLimitGHS.toLocaleString()}.`,
+      });
+    }
+
+    const allowedChannels: PaymentChannel[] = ['mtn_momo', 'telecel_cash', 'at_money', 'card'];
+    const targetChannel: PaymentChannel = allowedChannels.includes(channel) ? channel : 'mtn_momo';
+    const targetCurrency = currency === 'USD' ? 'USD' : 'GHS';
+    const targetEnv: EnvironmentMode = environment === 'live' ? 'live' : 'test';
 
     // In Live Mode: Enforce strict compliance - merchant must be verified and live-enabled
     if (targetEnv === 'live') {
       if (business.verificationStatus !== 'verified' || !business.isLiveEnabled) {
         return res.status(403).json({
           error: 'Merchant Not Verified for Live Processing',
-          message: `Merchant "${business.companyName}" has not completed live KYC verification. Only Test Mode payments are permitted until account is verified.`,
+          message: `Merchant "${business.companyName}" has not completed live KYC verification. Only Test Mode payments are permitted until verified.`,
         });
       }
     }
 
-    // Evaluate Risk using AI or Heuristics
-    const riskResult = await evaluateTransactionRisk({
-      companyName: business.companyName,
-      businessId: business.businessId,
-      amount: numericAmount,
-      currency: currency || 'GHS',
-      channel: channel || 'mtn_momo',
-      customerPhone,
-      customerEmail,
-    });
+    const riskResult = settings.aiFraudRiskScoringEnabled
+      ? await evaluateTransactionRisk({
+          companyName: business.companyName,
+          businessId: business.businessId,
+          amount: numericAmount,
+          currency: targetCurrency,
+          channel: targetChannel,
+          customerPhone: typeof customerPhone === 'string' ? customerPhone : undefined,
+          customerEmail: typeof customerEmail === 'string' ? customerEmail : undefined,
+        })
+      : { riskScore: 0.05, recommendation: 'APPROVE' as const, confidence: 0.9, reasons: ['Default check'] };
 
     const transaction = storage.createTransaction({
       businessId: business.businessId,
       amount: numericAmount,
-      currency: currency || 'GHS',
-      channel: (channel as PaymentChannel) || 'mtn_momo',
-      customerName,
-      customerEmail,
-      customerPhone,
+      currency: targetCurrency,
+      channel: targetChannel,
+      customerName: typeof customerName === 'string' ? customerName : undefined,
+      customerEmail: typeof customerEmail === 'string' ? customerEmail : undefined,
+      customerPhone: typeof customerPhone === 'string' ? customerPhone : undefined,
       environment: targetEnv,
-      idempotencyKey,
+      idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey.slice(0, 128) : undefined,
     });
 
-    // Record AI risk analysis
-    storage.updateTransactionStatus(transaction.reference, 'PENDING', {
-      riskScore: riskResult.riskScore,
-      riskAnalysis: {
-        recommendation: riskResult.recommendation,
-        confidence: riskResult.confidence,
-        reasons: riskResult.reasons,
-      },
-    });
+    if (transaction.status === 'CREATED') {
+      storage.updateTransactionStatus(transaction.reference, 'PENDING', {
+        riskScore: riskResult.riskScore,
+        riskAnalysis: {
+          recommendation: riskResult.recommendation,
+          confidence: riskResult.confidence,
+          reasons: riskResult.reasons,
+        },
+      });
+    }
 
-    // Initialize with Payment Provider (Paystack in live mode, sandbox simulator in test mode)
-    const host = req.get('host') || 'localhost:3000';
+    const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
     const protocol = req.protocol || 'http';
     const callbackUrl = `${protocol}://${host}/pay/status/${transaction.reference}`;
 
     const providerResult = await paymentGateway.initializeTransaction({
       reference: transaction.reference,
       amount: numericAmount,
-      email: customerEmail || (customerPhone ? `${customerPhone}@easytranz.internal` : 'customer@easytranz.internal'),
-      currency: currency || 'GHS',
+      email:
+        (typeof customerEmail === 'string' && customerEmail.includes('@') ? customerEmail : undefined) ||
+        'customer@easytranz.internal',
+      currency: targetCurrency,
       callback_url: callbackUrl,
-      channels: channel === 'card' ? ['card'] : ['mobile_money', 'card'],
+      channels: targetChannel === 'card' ? ['card'] : ['mobile_money', 'card'],
       environment: targetEnv,
       metadata: {
         businessId: business.businessId,
         companyName: business.companyName,
-        customerPhone,
         environment: targetEnv,
       },
     });
@@ -206,30 +417,31 @@ app.post('/api/checkout/initialize', async (req: Request, res: Response) => {
       });
     }
 
-    // Dispatch webhook event
-    dispatchWebhookEvent('transaction.created', transaction, business.businessId);
+    const updatedTx = storage.getTransaction(transaction.reference)!;
+    dispatchWebhookEvent('transaction.created', toPublicTransactionReceipt(updatedTx), business.businessId);
 
     return res.json({
       status: 'success',
-      transaction: storage.getTransaction(transaction.reference),
-      riskAssessment: riskResult,
+      transaction: toPublicTransactionReceipt(updatedTx),
       authorization_url: providerResult.data?.authorization_url,
       access_code: providerResult.data?.access_code,
       isLive: targetEnv === 'live',
     });
   } catch (error: any) {
+    if (error instanceof IdempotencyConflictError) {
+      return res.status(409).json({ error: 'Idempotency Conflict', message: error.message });
+    }
     console.error('Checkout initialize error:', error);
-    return res.status(500).json({ error: 'Internal server error', message: error.message });
+    return res.status(500).json({ error: 'Failed to initialize checkout session.' });
   }
 });
 
 // Processes/Authorizes customer payment
-// In LIVE mode: calls authoritative provider verification and rejects fake updates.
-// In TEST mode: supports simulated USSD prompt confirmation.
-app.post('/api/checkout/process', async (req: Request, res: Response) => {
+// LIVE mode: calls authoritative provider verification only. TEST mode: controlled sandbox USSD simulation.
+app.post('/api/checkout/process', applyRateLimit('CHECKOUT_INIT'), async (req: Request, res: Response) => {
   try {
-    const { reference, pinOrOtp, simulateFailure } = req.body;
-    if (!reference) {
+    const { reference, simulateFailure } = req.body || {};
+    if (!reference || typeof reference !== 'string') {
       return res.status(400).json({ error: 'Missing transaction reference' });
     }
 
@@ -239,66 +451,100 @@ app.post('/api/checkout/process', async (req: Request, res: Response) => {
     }
 
     if (tx.status === 'SUCCESSFUL') {
-      return res.json({ status: 'success', transaction: tx, message: 'Transaction already completed.' });
+      return res.json({
+        status: 'success',
+        transaction: toPublicTransactionReceipt(tx),
+        message: 'Transaction already completed.',
+      });
+    }
+
+    if (tx.status !== 'CREATED' && tx.status !== 'PENDING') {
+      return res.status(409).json({
+        error: 'Invalid Transaction State',
+        message: `Transaction in terminal state (${tx.status}) cannot be re-processed.`,
+      });
     }
 
     storage.updateTransactionStatus(reference, 'PROCESSING');
 
-    // LIVE REAL-MONEY MODE: Authoritative Provider Verification ONLY
+    // LIVE REAL-MONEY MODE: Authoritative Provider Verification ONLY (client simulateFailure ignored)
     if (tx.environment === 'live') {
       const verifyRes = await paymentGateway.verifyTransaction(reference, 'live');
-      if (verifyRes.status && verifyRes.data?.status === 'success') {
+      if (
+        verifyRes.status &&
+        verifyRes.data?.status === 'success' &&
+        verifyRes.data.amount === tx.amount &&
+        (verifyRes.data.currency || 'GHS').toUpperCase() === tx.currency
+      ) {
         const successTx = storage.updateTransactionStatus(reference, 'SUCCESSFUL', {
-          providerReference: String(verifyRes.data.id || verifyRes.data.reference || `PAYSTACK-${Date.now()}`),
+          providerReference: String(verifyRes.data.id || verifyRes.data.reference),
         });
-        dispatchWebhookEvent('transaction.successful', successTx, tx.businessId);
+        if (successTx) {
+          dispatchWebhookEvent('transaction.successful', toPublicTransactionReceipt(successTx), tx.businessId);
+        }
         return res.json({
           status: 'success',
-          transaction: successTx,
+          transaction: successTx ? toPublicTransactionReceipt(successTx) : null,
           message: 'Real-money payment verified and credited.',
         });
       } else {
         const failedTx = storage.updateTransactionStatus(reference, 'FAILED', {
           errorMessage: verifyRes.message || 'Payment provider rejected or unverified.',
         });
-        dispatchWebhookEvent('transaction.failed', failedTx, tx.businessId);
+        if (failedTx) {
+          dispatchWebhookEvent('transaction.failed', toPublicTransactionReceipt(failedTx), tx.businessId);
+        }
         return res.status(402).json({
           status: 'failed',
-          transaction: failedTx,
+          transaction: failedTx ? toPublicTransactionReceipt(failedTx) : null,
           error: 'Unverified Payment',
           message: verifyRes.message || 'Payment could not be verified by payment gateway.',
         });
       }
     }
 
-    // TEST SANDBOX MODE: Controlled Simulation
+    // TEST SANDBOX MODE ONLY
+    if (!storage.getPlatformSettings().momoPromptSimulatorEnabled) {
+      const failedTx = storage.updateTransactionStatus(reference, 'FAILED', {
+        errorMessage: 'Sandbox simulator disabled by administrator.',
+      });
+      return res.status(403).json({ status: 'failed', transaction: failedTx ? toPublicTransactionReceipt(failedTx) : null });
+    }
+
     if (simulateFailure) {
       const failedTx = storage.updateTransactionStatus(reference, 'FAILED', {
         errorMessage: 'Customer rejected USSD authorization prompt on handset.',
       });
-      dispatchWebhookEvent('transaction.failed', failedTx, tx.businessId);
-      return res.json({ status: 'failed', transaction: failedTx });
+      if (failedTx) {
+        dispatchWebhookEvent('transaction.failed', toPublicTransactionReceipt(failedTx), tx.businessId);
+      }
+      return res.json({ status: 'failed', transaction: failedTx ? toPublicTransactionReceipt(failedTx) : null });
     }
 
     const successTx = storage.updateTransactionStatus(reference, 'SUCCESSFUL', {
       providerReference: `TELCO-TEST-AUTH-${Date.now()}`,
     });
 
-    dispatchWebhookEvent('transaction.successful', successTx, tx.businessId);
+    if (successTx) {
+      dispatchWebhookEvent('transaction.successful', toPublicTransactionReceipt(successTx), tx.businessId);
+    }
 
     return res.json({
       status: 'success',
-      transaction: successTx,
+      transaction: successTx ? toPublicTransactionReceipt(successTx) : null,
       message: 'Sandbox payment completed and simulated receipt issued.',
     });
   } catch (error: any) {
+    if (error instanceof InvalidStateTransitionError) {
+      return res.status(409).json({ error: 'Invalid Transaction State', message: error.message });
+    }
     console.error('Checkout process error:', error);
-    return res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: 'Unable to process checkout payment.' });
   }
 });
 
-// Authoritative verification endpoint (for live polling or after provider redirect)
-app.post('/api/checkout/verify/:reference', async (req: Request, res: Response) => {
+// Authoritative verification endpoint (never fakes success for pending test transactions)
+app.post('/api/checkout/verify/:reference', applyRateLimit('CHECKOUT_INIT'), async (req: Request, res: Response) => {
   try {
     const { reference } = req.params;
     const tx = storage.getTransaction(reference);
@@ -307,56 +553,69 @@ app.post('/api/checkout/verify/:reference', async (req: Request, res: Response) 
     }
 
     if (tx.status === 'SUCCESSFUL') {
-      return res.json({ status: 'success', transaction: tx, message: 'Transaction already completed.' });
+      return res.json({ status: 'success', transaction: toPublicTransactionReceipt(tx), message: 'Transaction completed.' });
     }
 
     if (tx.environment === 'live') {
+      if (tx.status === 'FAILED' || tx.status === 'CANCELLED' || tx.status === 'REFUNDED') {
+        return res.json({ status: tx.status.toLowerCase(), transaction: toPublicTransactionReceipt(tx) });
+      }
       const verifyRes = await paymentGateway.verifyTransaction(reference, 'live');
       if (verifyRes.status && verifyRes.data?.status === 'success') {
-        // Enforce amount match check
-        if (verifyRes.data.amount && verifyRes.data.amount !== tx.amount) {
+        if (
+          verifyRes.data.amount !== tx.amount ||
+          (verifyRes.data.currency || 'GHS').toUpperCase() !== tx.currency
+        ) {
           const flagged = storage.updateTransactionStatus(reference, 'FAILED', {
-            errorMessage: 'Amount tampering detected during provider verification',
+            errorMessage: 'Amount or currency mismatch detected during provider verification',
           });
-          return res.status(400).json({ status: 'failed', error: 'Amount mismatch', transaction: flagged });
+          return res.status(400).json({
+            status: 'failed',
+            error: 'Amount mismatch',
+            transaction: flagged ? toPublicTransactionReceipt(flagged) : null,
+          });
         }
 
         const successTx = storage.updateTransactionStatus(reference, 'SUCCESSFUL', {
           providerReference: String(verifyRes.data.id || verifyRes.data.reference),
         });
-        dispatchWebhookEvent('transaction.successful', successTx, tx.businessId);
-        return res.json({ status: 'success', transaction: successTx });
-      } else {
-        return res.json({
-          status: 'pending',
-          transaction: tx,
-          message: verifyRes.message || 'Payment awaiting customer approval with provider.',
-        });
+        if (successTx) {
+          dispatchWebhookEvent('transaction.successful', toPublicTransactionReceipt(successTx), tx.businessId);
+        }
+        return res.json({ status: 'success', transaction: successTx ? toPublicTransactionReceipt(successTx) : null });
       }
-    } else {
-      return res.json({ status: 'success', transaction: tx });
+      return res.json({
+        status: 'pending',
+        transaction: toPublicTransactionReceipt(tx),
+        message: verifyRes.message || 'Payment awaiting customer approval with provider.',
+      });
     }
+
+    // In test mode, reflect honest current state instead of faking success
+    return res.json({
+      status: tx.status === 'FAILED' ? 'failed' : 'pending',
+      transaction: toPublicTransactionReceipt(tx),
+    });
   } catch (error: any) {
-    return res.status(500).json({ error: error.message });
+    console.error('Checkout verify error:', error);
+    return res.status(500).json({ error: 'Verification failed.' });
   }
 });
 
-// Authoritative transaction check
+// Safe masked transaction receipt status endpoint
 app.get('/api/checkout/status/:reference', (req: Request, res: Response) => {
-  const { reference } = req.params;
-  const tx = storage.getTransaction(reference);
+  const tx = storage.getTransaction(req.params.reference);
   if (!tx) {
     return res.status(404).json({ error: 'Transaction not found' });
   }
-  return res.json(tx);
+  return res.json(toPublicTransactionReceipt(tx));
 });
 
 // ==========================================
 // 2. BUSINESS / MERCHANT PORTAL API
 // ==========================================
 
-// Register a new merchant
-app.post('/api/business/register', async (req: Request, res: Response) => {
+app.post('/api/business/register', applyRateLimit('AUTH_ATTEMPTS'), async (req: Request, res: Response) => {
   try {
     const {
       ownerName,
@@ -372,16 +631,10 @@ app.post('/api/business/register', async (req: Request, res: Response) => {
       address,
       description,
       password,
-    } = req.body;
+    } = req.body || {};
 
-    if (!ownerName || !email || !companyName || !momoNumber || !network) {
-      return res.status(400).json({ error: 'Missing required registration fields' });
-    }
-
-    // Check if email already registered
-    const existing = storage.getBusiness(email);
-    if (existing) {
-      return res.status(409).json({ error: 'A business with this email address already exists.' });
+    if (!ownerName || !email || !companyName || !momoNumber || !network || !password) {
+      return res.status(400).json({ error: 'Missing required registration fields including password.' });
     }
 
     const result = await storage.registerBusiness({
@@ -400,36 +653,45 @@ app.post('/api/business/register', async (req: Request, res: Response) => {
       password,
     });
 
+    const { session, token } = sessionManager.createSession({
+      userId: result.business.businessId,
+      userType: 'merchant',
+      email: result.business.email,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'Browser',
+    });
+
     return res.status(201).json({
       status: 'success',
       message: 'Business registered successfully. Welcome SMS dispatched to merchant.',
-      business: result.business,
+      business: toSafeBusiness(result.business),
       sms: result.sms,
+      token,
+      session,
     });
   } catch (err: any) {
-    console.error('Business register error:', err);
-    return res.status(500).json({ error: err.message });
+    const msg = err?.message || 'Registration failed.';
+    const status = msg.includes('already exists') ? 409 : msg.includes('Password') ? 400 : 400;
+    return res.status(status).json({ error: msg });
   }
 });
 
-// Business / Merchant Portal Login
-app.post('/api/business/login', async (req: Request, res: Response) => {
+app.post('/api/business/login', applyRateLimit('AUTH_ATTEMPTS'), async (req: Request, res: Response) => {
   try {
-    const { identifier, password } = req.body;
-    if (!identifier || !password) {
+    const { identifier, password } = req.body || {};
+    if (!identifier || !password || typeof identifier !== 'string' || typeof password !== 'string') {
       return res.status(400).json({ error: 'Please enter your business email/ID and password.' });
     }
 
-    const ip = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
+    const ip = getClientIp(req);
     const userAgent = req.headers['user-agent'] || 'Browser';
-    const rateLimitKey = `login:biz:${identifier.trim().toLowerCase()}`;
+    const rateLimitKey = `login:biz:${ip}:${identifier.trim().toLowerCase()}`;
 
-    // Rate Limit & Progressive Lockout Check
     const rateCheck = rateLimiter.checkLoginLimit(rateLimitKey);
     if (!rateCheck.allowed) {
       return res.status(429).json({
         error: 'Account Temporarily Locked Out',
-        message: `Too many failed login attempts detected. Please wait ${rateCheck.retryAfterSec || 900} seconds before retrying.`,
+        message: `Too many failed login attempts. Please wait ${rateCheck.retryAfterSec || 900} seconds before retrying.`,
         retryAfterSec: rateCheck.retryAfterSec,
       });
     }
@@ -437,101 +699,117 @@ app.post('/api/business/login', async (req: Request, res: Response) => {
     const result = await storage.businessLogin(identifier, password);
     if (!result.success || !result.business) {
       rateLimiter.recordFailedAttempt(rateLimitKey);
-      sessionManager.recordSecurityEvent({
-        userId: identifier,
-        userType: 'merchant',
+      sessionManager.logSecurityEvent({
+        userId: identifier.trim(),
         eventType: 'LOGIN_FAILED',
         ipAddress: ip,
         userAgent,
-        metadata: { reason: result.error },
+        details: result.error || 'Merchant authentication failed',
       });
-      return res.status(401).json({ error: result.error || 'Authentication failed' });
+      return res.status(401).json({ error: result.error || 'Invalid credentials.' });
     }
 
-    // Clear failed attempts on success
     rateLimiter.clearAttempts(rateLimitKey);
 
-    // Create secure session
-    const session = sessionManager.createSession({
-      userId: result.business.businessId,
-      userType: 'merchant',
-      ipAddress: ip,
-      userAgent,
-    });
-
-    // Check MFA Status
-    const mfaConfig = mfaService.getConfig(result.business.businessId);
-    if (mfaConfig && mfaConfig.mfaEnabled) {
+    if (mfaService.isMfaEnabled(result.business.businessId)) {
+      const mfaPendingToken = createPendingMfaToken({
+        userId: result.business.businessId,
+        userType: 'merchant',
+        email: result.business.email,
+        ipAddress: ip,
+        userAgent,
+      });
       return res.json({
         status: 'mfa_required',
         mfaRequired: true,
-        tempToken: session.sessionId,
+        mfaPendingToken,
+        userId: result.business.businessId,
         message: 'Two-factor authentication required. Please enter your 6-digit authenticator code.',
       });
     }
 
+    const { session, token } = sessionManager.createSession({
+      userId: result.business.businessId,
+      userType: 'merchant',
+      email: result.business.email,
+      ipAddress: ip,
+      userAgent,
+      mfaVerified: false,
+    });
+
     return res.json({
       status: 'success',
-      business: result.business,
-      token: session.sessionId,
+      business: toSafeBusiness(result.business),
+      token,
       session,
-      message: 'Authentication successful. Redirecting to business portal.',
+      message: 'Authentication successful.',
     });
   } catch (err: any) {
     console.error('Business login error:', err);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Authentication service error.' });
   }
 });
 
-// Get business details
-app.get('/api/business/:identifier', (req: Request, res: Response) => {
+// Protected Business Endpoints (Require valid Merchant/Admin Bearer session + Tenant ownership check)
+app.get('/api/business/:identifier', requirePortalSession(['merchant', 'admin']), (req: PortalRequest, res: Response) => {
   const business = storage.getBusiness(req.params.identifier);
   if (!business) {
     return res.status(404).json({ error: 'Business not found' });
   }
-  return res.json(business);
+  if (!isOwnerOrAdmin(req, business.businessId)) {
+    return res.status(403).json({ error: 'Forbidden: Cross-merchant access denied.' });
+  }
+  return res.json(toSafeBusiness(business));
 });
 
-// List all businesses
-app.get('/api/businesses', (req: Request, res: Response) => {
-  return res.json(storage.getAllBusinesses());
+app.get('/api/businesses', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
+  return res.json(storage.getAllBusinesses().map(toSafeBusiness));
 });
 
-// Rotate QR code credential
-app.post('/api/business/:businessId/rotate-qr', (req: Request, res: Response) => {
+app.post('/api/business/:businessId/rotate-qr', requirePortalSession(['merchant', 'admin']), (req: PortalRequest, res: Response) => {
+  if (!isOwnerOrAdmin(req, req.params.businessId)) {
+    return res.status(403).json({ error: 'Forbidden: Cross-merchant access denied.' });
+  }
   const business = storage.rotateQrCode(req.params.businessId);
   if (!business) {
     return res.status(404).json({ error: 'Business not found' });
   }
-  return res.json({ status: 'success', business });
+  return res.json({ status: 'success', business: toSafeBusiness(business) });
 });
 
-// Get business transactions
-app.get('/api/business/:businessId/transactions', (req: Request, res: Response) => {
+app.get('/api/business/:businessId/transactions', requirePortalSession(['merchant', 'admin']), (req: PortalRequest, res: Response) => {
   const { businessId } = req.params;
+  if (!isOwnerOrAdmin(req, businessId)) {
+    return res.status(403).json({ error: 'Forbidden: Cross-merchant access denied.' });
+  }
   const { status, environment, limit } = req.query;
-
   const txs = storage.getTransactions({
     businessId,
     status: status as any,
     environment: environment as any,
-    limit: limit ? Number(limit) : undefined,
+    limit: limit ? Math.min(200, Math.max(1, Number(limit) || 50)) : undefined,
   });
-
   return res.json(txs);
 });
 
-// Request settlement
-app.post('/api/business/:businessId/settlement', (req: Request, res: Response) => {
+app.post('/api/business/:businessId/settlement', requirePortalSession(['merchant', 'admin']), (req: PortalRequest, res: Response) => {
   try {
     const { businessId } = req.params;
-    const { amount, destinationAccount, type } = req.body;
+    if (!isOwnerOrAdmin(req, businessId)) {
+      return res.status(403).json({ error: 'Forbidden: Cross-merchant access denied.' });
+    }
+    const { amount, destinationAccount, type } = req.body || {};
+    const business = storage.getBusiness(businessId);
+    if (!business) {
+      return res.status(404).json({ error: 'Business not found' });
+    }
 
     const settlement = storage.requestSettlement(
       businessId,
       Number(amount),
-      destinationAccount,
-      type || 'momo'
+      typeof destinationAccount === 'string' && destinationAccount.trim() ? destinationAccount.trim() : business.momoNumber,
+      type === 'bank' ? 'bank' : 'momo',
+      req.authSession?.userId
     );
 
     return res.json({ status: 'success', settlement });
@@ -540,15 +818,27 @@ app.post('/api/business/:businessId/settlement', (req: Request, res: Response) =
   }
 });
 
-// List settlements
-app.get('/api/business/:businessId/settlements', (req: Request, res: Response) => {
+app.get('/api/business/:businessId/settlements', requirePortalSession(['merchant', 'admin']), (req: PortalRequest, res: Response) => {
+  if (!isOwnerOrAdmin(req, req.params.businessId)) {
+    return res.status(403).json({ error: 'Forbidden: Cross-merchant access denied.' });
+  }
   return res.json(storage.getSettlements(req.params.businessId));
 });
 
-// Request refund
-app.post('/api/business/:businessId/refund', (req: Request, res: Response) => {
+app.post('/api/business/:businessId/refund', requirePortalSession(['merchant', 'admin']), (req: PortalRequest, res: Response) => {
   try {
-    const { transactionReference, reason } = req.body;
+    const { businessId } = req.params;
+    if (!isOwnerOrAdmin(req, businessId)) {
+      return res.status(403).json({ error: 'Forbidden: Cross-merchant access denied.' });
+    }
+    const { transactionReference, reason } = req.body || {};
+    if (!transactionReference || typeof transactionReference !== 'string') {
+      return res.status(400).json({ error: 'Missing transactionReference' });
+    }
+    const tx = storage.getTransaction(transactionReference);
+    if (!tx || tx.businessId !== businessId) {
+      return res.status(403).json({ error: 'Transaction does not belong to this merchant account.' });
+    }
     const refund = storage.requestRefund(transactionReference, reason || 'Customer requested return');
     return res.json({ status: 'success', refund });
   } catch (err: any) {
@@ -556,8 +846,10 @@ app.post('/api/business/:businessId/refund', (req: Request, res: Response) => {
   }
 });
 
-// List refunds
-app.get('/api/business/:businessId/refunds', (req: Request, res: Response) => {
+app.get('/api/business/:businessId/refunds', requirePortalSession(['merchant', 'admin']), (req: PortalRequest, res: Response) => {
+  if (!isOwnerOrAdmin(req, req.params.businessId)) {
+    return res.status(403).json({ error: 'Forbidden: Cross-merchant access denied.' });
+  }
   return res.json(storage.getRefunds(req.params.businessId));
 });
 
@@ -565,21 +857,15 @@ app.get('/api/business/:businessId/refunds', (req: Request, res: Response) => {
 // 3. DEVELOPER PORTAL & API KEYS
 // ==========================================
 
-// Register developer account
-app.post('/api/developer/register', (req: Request, res: Response) => {
+app.post('/api/developer/register', applyRateLimit('AUTH_ATTEMPTS'), async (req: Request, res: Response) => {
   try {
-    const { fullName, email, phone, password, organization, appName, websiteUrl, integrationType } = req.body;
+    const { fullName, email, phone, password, organization, appName, websiteUrl, integrationType } = req.body || {};
 
-    if (!fullName || !email || !appName) {
-      return res.status(400).json({ error: 'Missing required developer registration parameters' });
+    if (!fullName || !email || !appName || !password) {
+      return res.status(400).json({ error: 'Full name, email, application name, and password are required.' });
     }
 
-    const existing = storage.getDeveloperByEmail(email);
-    if (existing) {
-      return res.status(409).json({ error: 'A developer account already exists with this email address. Please sign in.' });
-    }
-
-    const result = storage.registerDeveloper({
+    const result = await storage.registerDeveloper({
       fullName,
       email,
       phone,
@@ -587,128 +873,213 @@ app.post('/api/developer/register', (req: Request, res: Response) => {
       organization,
       appName,
       websiteUrl,
-      integrationType: integrationType || 'e_commerce',
+      integrationType: integrationType || 'e_commerce_checkout',
     });
 
-    return res.status(201).json(result);
+    const { session, token } = sessionManager.createSession({
+      userId: result.developer.id,
+      userType: 'developer',
+      email: result.developer.email,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'Browser',
+    });
+
+    return res.status(201).json({
+      status: 'success',
+      developer: toSafeDeveloper(result.developer),
+      apiKey: toSafeApiKey(result.apiKey),
+      rawSecretKey: result.rawSecretKey, // Displayed once at registration
+      sms: result.sms,
+      token,
+      session,
+    });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    const msg = err?.message || 'Developer registration failed.';
+    const status = msg.includes('already exists') ? 409 : 400;
+    return res.status(status).json({ error: msg });
   }
 });
 
-// Developer Login
-app.post('/api/developer/login', async (req: Request, res: Response) => {
-  const { email, password } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ error: 'Email and password are required.' });
-  }
+app.post('/api/developer/login', applyRateLimit('AUTH_ATTEMPTS'), async (req: Request, res: Response) => {
+  try {
+    const { email, password } = req.body || {};
+    if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
 
-  const result = await storage.loginDeveloper(email, password);
-  if (!result.success) {
-    return res.status(401).json({ error: result.error || 'Authentication failed.' });
-  }
+    const ip = getClientIp(req);
+    const rateLimitKey = `login:dev:${ip}:${email.trim().toLowerCase()}`;
+    const rateCheck = rateLimiter.checkLoginLimit(rateLimitKey);
+    if (!rateCheck.allowed) {
+      return res.status(429).json({
+        error: 'Too Many Login Attempts',
+        message: `Account temporarily locked. Retry in ${rateCheck.retryAfterSec || 900} seconds.`,
+        retryAfterSec: rateCheck.retryAfterSec,
+      });
+    }
 
-  return res.json({
-    status: 'success',
-    developer: result.developer,
-    apiKey: result.apiKey,
-  });
+    const result = await storage.loginDeveloper(email, password);
+    if (!result.success || !result.developer) {
+      rateLimiter.recordFailedAttempt(rateLimitKey);
+      return res.status(401).json({ error: result.error || 'Authentication failed.' });
+    }
+
+    rateLimiter.clearAttempts(rateLimitKey);
+
+    const { session, token } = sessionManager.createSession({
+      userId: result.developer.id,
+      userType: 'developer',
+      email: result.developer.email,
+      ipAddress: ip,
+      userAgent: req.headers['user-agent'] || 'Browser',
+    });
+
+    return res.json({
+      status: 'success',
+      developer: toSafeDeveloper(result.developer),
+      token,
+      session,
+    });
+  } catch (err: any) {
+    console.error('Developer login error:', err);
+    return res.status(500).json({ error: 'Authentication service error.' });
+  }
 });
 
-// Get developer profile
-app.get('/api/developer/:email', (req: Request, res: Response) => {
+app.get('/api/developer/:email', requirePortalSession(['developer', 'admin']), (req: PortalRequest, res: Response) => {
   const dev = storage.getDeveloperByEmail(req.params.email);
   if (!dev) {
     return res.status(404).json({ error: 'Developer not found' });
   }
-  return res.json(dev);
+  if (!isOwnerOrAdmin(req, dev.id)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  return res.json(toSafeDeveloper(dev));
 });
 
-// List developer API keys
-app.get('/api/developer/:developerId/keys', (req: Request, res: Response) => {
-  return res.json(storage.getApiKeys(req.params.developerId));
+app.get('/api/developer/:developerId/keys', requirePortalSession(['developer', 'admin']), (req: PortalRequest, res: Response) => {
+  if (!isOwnerOrAdmin(req, req.params.developerId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  return res.json(storage.getApiKeys(req.params.developerId).map(toSafeApiKey));
 });
 
-// Generate new API key
-app.post('/api/developer/:developerId/keys', (req: Request, res: Response) => {
+app.post('/api/developer/:developerId/keys', requirePortalSession(['developer', 'admin']), (req: PortalRequest, res: Response) => {
   const { developerId } = req.params;
-  const { name, environment, scopes, ipWhitelist } = req.body;
+  if (!isOwnerOrAdmin(req, developerId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const { name, environment, scopes, ipWhitelist } = req.body || {};
 
   const result = storage.createApiKey({
     developerId,
-    name: name || 'API Key',
-    environment: (environment as EnvironmentMode) || 'test',
-    scopes: Array.isArray(scopes) ? scopes : ['payments:write', 'payments:read'],
-    ipWhitelist: Array.isArray(ipWhitelist) ? ipWhitelist : [],
+    name: typeof name === 'string' && name.trim() ? name : 'API Key',
+    environment: environment === 'live' ? 'live' : 'test',
+    scopes: Array.isArray(scopes) ? scopes.filter((s) => typeof s === 'string') : ['payments:write', 'payments:read'],
+    ipWhitelist: Array.isArray(ipWhitelist) ? ipWhitelist.filter((ip) => typeof ip === 'string') : [],
   });
 
-  return res.status(201).json(result);
+  return res.status(201).json({
+    apiKey: toSafeApiKey(result.apiKey),
+    rawSecretKey: result.rawSecretKey, // Returned ONLY once at creation
+  });
 });
 
-// Revoke API key
-app.post('/api/developer/keys/:keyId/revoke', (req: Request, res: Response) => {
+app.post('/api/developer/keys/:keyId/revoke', requirePortalSession(['developer', 'admin']), (req: PortalRequest, res: Response) => {
+  const key = storage.getApiKeyById(req.params.keyId);
+  if (!key) return res.status(404).json({ error: 'API Key not found' });
+  if (!isOwnerOrAdmin(req, key.developerId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const success = storage.revokeApiKey(req.params.keyId);
   return res.json({ success });
 });
 
-// Webhook endpoints management
-app.post('/api/developer/:developerId/webhooks', (req: Request, res: Response) => {
+app.post('/api/developer/:developerId/webhooks', requirePortalSession(['developer', 'admin']), async (req: PortalRequest, res: Response) => {
   const { developerId } = req.params;
-  const { url, events } = req.body;
+  if (!isOwnerOrAdmin(req, developerId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const { url, events } = req.body || {};
+  if (!url || typeof url !== 'string') {
+    return res.status(400).json({ error: 'Missing webhook URL' });
+  }
 
-  if (!url) return res.status(400).json({ error: 'Missing webhook URL' });
+  // SSRF Guard at registration time (protocol, IP literal, hostname, and DNS lookup check)
+  const urlCheck = await validateExternalUrlAsync(url);
+  if (!urlCheck.valid) {
+    return res.status(400).json({
+      error: 'Invalid Webhook URL',
+      message: urlCheck.reason || 'Webhook URL rejected by SSRF policy.',
+    });
+  }
 
   const endpoint = storage.createWebhookEndpoint({
     developerId,
-    url,
-    events: events || ['transaction.created', 'transaction.successful', 'transaction.failed'],
+    url: urlCheck.parsed!.toString(),
+    events: Array.isArray(events) && events.length > 0 ? events : ['transaction.created', 'transaction.successful', 'transaction.failed'],
   });
 
-  return res.status(201).json(endpoint);
+  return res.status(201).json(toSafeWebhook(endpoint, true)); // Reveal secret once upon creation
 });
 
-app.get('/api/developer/:developerId/webhooks', (req: Request, res: Response) => {
-  return res.json(storage.getWebhookEndpoints(req.params.developerId));
+app.get('/api/developer/:developerId/webhooks', requirePortalSession(['developer', 'admin']), (req: PortalRequest, res: Response) => {
+  if (!isOwnerOrAdmin(req, req.params.developerId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  return res.json(storage.getWebhookEndpoints(req.params.developerId).map((w) => toSafeWebhook(w, false)));
 });
 
-app.get('/api/developer/webhooks/deliveries', (req: Request, res: Response) => {
+app.get('/api/developer/webhooks/deliveries', requirePortalSession(['developer', 'admin']), (req: PortalRequest, res: Response) => {
   const endpointId = req.query.endpointId as string | undefined;
-  return res.json(storage.getWebhookDeliveries(endpointId));
+  const ownerFilter = req.authSession?.userType === 'admin' ? undefined : req.authSession?.userId;
+  return res.json(storage.getWebhookDeliveries(endpointId, ownerFilter));
 });
 
 // ==========================================
 // 4. REST API VERSION 1 (/v1/*)
-// Protected with Bearer etz_test_... or etz_live_...
+// Protected with Bearer etz_test_... or etz_live_..., Strict Tenant Isolation & Scopes
 // ==========================================
 
-// POST /v1/checkout - Initialize hosted checkout
-app.post('/v1/checkout', authenticateApiKey, async (req: Request, res: Response) => {
+app.post('/v1/checkout', applyRateLimit('API_MERCHANT'), authenticateApiKey('payments:write'), async (req: PortalRequest, res: Response) => {
   try {
-    const { amount, currency, reference, customer, callback_url, business_id } = req.body;
-    const apiKey = (req as any).apiKey;
+    const { amount, currency, customer, business_id } = req.body || {};
+    const apiKey = req.apiKey!;
+    const developer = req.developer!;
 
-    if (!amount || Number(amount) <= 0) {
+    const numericAmount = Math.round(Number(amount));
+    if (!Number.isFinite(numericAmount) || numericAmount < 50) {
       return res.status(400).json({
         error: 'Invalid amount',
-        message: 'Amount must be specified in the smallest currency unit (pesewas for GHS).',
+        message: 'Amount must be >= 50 in the smallest currency unit (pesewas for GHS).',
       });
     }
 
-    // Determine target business
-    const targetBusiness = business_id
-      ? storage.getBusiness(business_id)
-      : storage.getAllBusinesses()[0]; // Default to primary merchant
-
-    if (!targetBusiness) {
-      return res.status(404).json({ error: 'Merchant not found' });
+    const boundBusinessId = developer.linkedBusinessId;
+    if (!boundBusinessId) {
+      return res.status(403).json({ error: 'Developer account is not linked to a merchant entity.' });
+    }
+    if (business_id && business_id !== boundBusinessId) {
+      return res.status(403).json({ error: 'Forbidden: API key is not authorized for the requested business_id.' });
     }
 
-    const idempotencyKey = (req.headers['idempotency-key'] || req.headers['x-idempotency-key'] || req.body.idempotency_key) as string | undefined;
+    const targetBusiness = storage.getBusiness(boundBusinessId);
+    if (!targetBusiness) {
+      return res.status(404).json({ error: 'Linked merchant account not found' });
+    }
+
+    if (apiKey.environment === 'live' && (!targetBusiness.isLiveEnabled || targetBusiness.verificationStatus !== 'verified')) {
+      return res.status(403).json({ error: 'Linked merchant account is not KYC-verified for live transactions.' });
+    }
+
+    const idempotencyKey = (req.headers['idempotency-key'] || req.headers['x-idempotency-key'] || req.body?.idempotency_key) as
+      | string
+      | undefined;
 
     const tx = storage.createTransaction({
       businessId: targetBusiness.businessId,
-      amount: Math.round(Number(amount)),
-      currency: currency || 'GHS',
+      amount: numericAmount,
+      currency: currency === 'USD' ? 'USD' : 'GHS',
       channel: 'mtn_momo',
       customerName: customer?.name,
       customerEmail: customer?.email,
@@ -733,31 +1104,51 @@ app.post('/v1/checkout', authenticateApiKey, async (req: Request, res: Response)
       },
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    if (err instanceof IdempotencyConflictError) {
+      return res.status(409).json({ status: false, error: err.message });
+    }
+    return res.status(400).json({ status: false, error: err.message || 'Checkout initialization failed' });
   }
 });
 
-// GET /v1/transactions/:id - Retrieve transaction
-app.get('/v1/transactions/:id', authenticateApiKey, (req: Request, res: Response) => {
+app.get('/v1/transactions/:id', applyRateLimit('API_MERCHANT'), authenticateApiKey('payments:read'), (req: PortalRequest, res: Response) => {
+  const apiKey = req.apiKey!;
+  const developer = req.developer!;
   const tx = storage.getTransaction(req.params.id);
-  if (!tx) {
+
+  if (!tx || tx.businessId !== developer.linkedBusinessId || tx.environment !== apiKey.environment) {
     return res.status(404).json({ status: false, message: 'Transaction not found' });
   }
-  return res.json({ status: true, data: tx });
+  return res.json({ status: true, data: toPublicTransactionReceipt(tx) });
 });
 
-// GET /v1/transactions - List transactions
-app.get('/v1/transactions', authenticateApiKey, (req: Request, res: Response) => {
-  const apiKey = (req as any).apiKey;
-  const list = storage.getTransactions({ environment: apiKey.environment });
+app.get('/v1/transactions', applyRateLimit('API_MERCHANT'), authenticateApiKey('payments:read'), (req: PortalRequest, res: Response) => {
+  const apiKey = req.apiKey!;
+  const developer = req.developer!;
+  const list = storage
+    .getTransactions({
+      businessId: developer.linkedBusinessId,
+      environment: apiKey.environment,
+      limit: 100,
+    })
+    .map(toPublicTransactionReceipt);
   return res.json({ status: true, data: list });
 });
 
-// POST /v1/refunds - Submit refund
-app.post('/v1/refunds', authenticateApiKey, (req: Request, res: Response) => {
+app.post('/v1/refunds', applyRateLimit('API_MERCHANT'), authenticateApiKey('refunds:write'), (req: PortalRequest, res: Response) => {
   try {
-    const { reference, reason } = req.body;
-    if (!reference) return res.status(400).json({ error: 'Missing transaction reference' });
+    const apiKey = req.apiKey!;
+    const developer = req.developer!;
+    const { reference, reason } = req.body || {};
+    if (!reference || typeof reference !== 'string') {
+      return res.status(400).json({ error: 'Missing transaction reference' });
+    }
+
+    const tx = storage.getTransaction(reference);
+    if (!tx || tx.businessId !== developer.linkedBusinessId || tx.environment !== apiKey.environment) {
+      return res.status(404).json({ status: false, message: 'Transaction not found for this API tenant/environment' });
+    }
+
     const refund = storage.requestRefund(reference, reason || 'API Initiated Refund');
     return res.json({ status: true, data: refund });
   } catch (e: any) {
@@ -765,33 +1156,85 @@ app.post('/v1/refunds', authenticateApiKey, (req: Request, res: Response) => {
   }
 });
 
-// GET /v1/business/profile - Merchant profile
-app.get('/v1/business/profile', authenticateApiKey, (req: Request, res: Response) => {
-  const business = storage.getAllBusinesses()[0];
-  return res.json({ status: true, data: business });
+app.get('/v1/business/profile', applyRateLimit('API_MERCHANT'), authenticateApiKey('payments:read'), (req: PortalRequest, res: Response) => {
+  const developer = req.developer!;
+  const business = developer.linkedBusinessId ? storage.getBusiness(developer.linkedBusinessId) : undefined;
+  if (!business) {
+    return res.status(404).json({ status: false, message: 'Linked business profile not found' });
+  }
+  return res.json({ status: true, data: toSafeBusiness(business) });
 });
 
 // ==========================================
-// 5. ADMINISTRATOR DASHBOARD API
+// 5. ADMINISTRATOR AUTHENTICATION & CONSOLE API
 // ==========================================
 
-// Admin Login
-app.post('/api/admin/login', async (req: Request, res: Response) => {
+// Safe bootstrap status check (returns only boolean setupRequired)
+app.get('/api/admin/bootstrap-status', (_req: Request, res: Response) => {
+  return res.json({
+    setupRequired: storage.isAdminBootstrapRequired(),
+  });
+});
+
+// One-time First-Run Admin Claim (atomically locks itself once claimed or if ADMIN_PASSCODE env is set)
+app.post('/api/admin/bootstrap', applyRateLimit('AUTH_ATTEMPTS'), async (req: Request, res: Response) => {
   try {
-    const { email, password } = req.body;
-    if (!email || !password) {
+    if (!storage.isAdminBootstrapRequired()) {
+      return res.status(403).json({ error: 'Administrator bootstrap is already completed or configured by environment.' });
+    }
+
+    const { email, password, name } = req.body || {};
+    const claimResult = await storage.claimAdminAccount(email, password, name);
+    if (!claimResult.success || !claimResult.admin) {
+      return res.status(400).json({ error: claimResult.error || 'Failed to claim administrator access.' });
+    }
+
+    const { session, token } = sessionManager.createSession({
+      userId: claimResult.admin.id,
+      userType: 'admin',
+      email: claimResult.admin.email,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'AdminBrowser',
+      mfaVerified: false,
+    });
+
+    return res.status(201).json({
+      status: 'success',
+      admin: claimResult.admin,
+      token,
+      session,
+      message: 'Administrator credentials claimed and secured with scrypt hashing.',
+    });
+  } catch (err: any) {
+    console.error('Admin bootstrap error:', err);
+    return res.status(500).json({ error: 'Failed to complete administrator setup.' });
+  }
+});
+
+app.post('/api/admin/login', applyRateLimit('AUTH_ATTEMPTS'), async (req: Request, res: Response) => {
+  try {
+    const { email, password } = req.body || {};
+    if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
       return res.status(400).json({ error: 'Email and password are required.' });
     }
 
-    const ip = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
+    if (storage.isAdminBootstrapRequired()) {
+      return res.status(403).json({
+        error: 'Admin Setup Required',
+        setupRequired: true,
+        message: 'Claim initial administrator credentials before signing in.',
+      });
+    }
+
+    const ip = getClientIp(req);
     const userAgent = req.headers['user-agent'] || 'AdminBrowser';
-    const rateLimitKey = `login:admin:${email.trim().toLowerCase()}`;
+    const rateLimitKey = `login:admin:${ip}:${email.trim().toLowerCase()}`;
 
     const rateCheck = rateLimiter.checkLoginLimit(rateLimitKey);
     if (!rateCheck.allowed) {
       return res.status(429).json({
         error: 'Administrator Console Locked',
-        message: `Too many failed admin login attempts. Account temporarily locked for 15 minutes. Try again in ${rateCheck.retryAfterSec || 900} seconds.`,
+        message: `Too many failed admin login attempts. Retry in ${rateCheck.retryAfterSec || 900} seconds.`,
         retryAfterSec: rateCheck.retryAfterSec,
       });
     }
@@ -799,43 +1242,60 @@ app.post('/api/admin/login', async (req: Request, res: Response) => {
     const result = await storage.loginAdmin(email, password);
     if (!result.success || !result.admin) {
       rateLimiter.recordFailedAttempt(rateLimitKey);
-      sessionManager.recordSecurityEvent({
-        userId: email,
-        userType: 'admin',
+      sessionManager.logSecurityEvent({
+        userId: email.trim(),
         eventType: 'LOGIN_FAILED',
         ipAddress: ip,
         userAgent,
-        metadata: { reason: result.error },
+        details: result.error || 'Admin login failed',
       });
-      return res.status(401).json({ error: result.error || 'Authentication failed.' });
+      return res.status(401).json({ error: result.error || 'Invalid credentials.' });
     }
 
     rateLimiter.clearAttempts(rateLimitKey);
 
-    const session = sessionManager.createSession({
+    if (mfaService.isMfaEnabled(result.admin.id)) {
+      const mfaPendingToken = createPendingMfaToken({
+        userId: result.admin.id,
+        userType: 'admin',
+        email: result.admin.email,
+        ipAddress: ip,
+        userAgent,
+      });
+      return res.json({
+        status: 'mfa_required',
+        mfaRequired: true,
+        mfaPendingToken,
+        userId: result.admin.id,
+        message: 'Two-factor authentication required to access Admin Console.',
+      });
+    }
+
+    const { session, token } = sessionManager.createSession({
       userId: result.admin.id,
       userType: 'admin',
+      email: result.admin.email,
       ipAddress: ip,
       userAgent,
-      mfaVerified: true, // System admin default test session verified
+      mfaVerified: false,
     });
 
     return res.json({
       status: 'success',
       admin: result.admin,
-      token: session.sessionId,
+      token,
       session,
-      mfaEnforced: true,
+      mfaEnforced: mfaService.isMfaEnabled(result.admin.id),
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    console.error('Admin login error:', err);
+    return res.status(500).json({ error: 'Authentication service error.' });
   }
 });
 
-// Admin Password Change
-app.post('/api/admin/change-password', async (req: Request, res: Response) => {
+app.post('/api/admin/change-password', requirePortalSession(['admin']), async (req: PortalRequest, res: Response) => {
   try {
-    const { currentPassword, newPassword } = req.body;
+    const { currentPassword, newPassword } = req.body || {};
     if (!currentPassword || !newPassword) {
       return res.status(400).json({ error: 'Current password and new password are required.' });
     }
@@ -845,49 +1305,56 @@ app.post('/api/admin/change-password', async (req: Request, res: Response) => {
       return res.status(400).json({ error: result.error });
     }
 
+    // Revoke other admin sessions upon password rotation
+    if (req.authSession) {
+      sessionManager.revokeAllUserSessions(req.authSession.userId, req.authSession.sessionId);
+    }
+
     return res.json({ status: 'success', message: 'Password updated successfully with scrypt hashing.' });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    console.error('Admin password change error:', err);
+    return res.status(500).json({ error: 'Failed to update password.' });
   }
 });
 
-// Admin Platform Settings (Feature Flags & Fees)
-app.get('/api/admin/settings', (req: Request, res: Response) => {
+app.get('/api/admin/settings', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(storage.getPlatformSettings());
 });
 
-app.post('/api/admin/settings', (req: Request, res: Response) => {
-  const { settings } = req.body;
-  const updated = storage.updatePlatformSettings(settings || {});
+app.post('/api/admin/settings', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const { settings } = req.body || {};
+  const updated = storage.updatePlatformSettings(settings || {}, req.authSession!.email);
   return res.json({ status: 'success', settings: updated });
 });
 
-app.get('/api/admin/stats', (req: Request, res: Response) => {
+app.get('/api/admin/stats', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(storage.getPlatformStats());
 });
 
-app.post('/api/admin/business/:businessId/verify', (req: Request, res: Response) => {
-  const { status } = req.body;
-  const updated = storage.updateBusinessVerification(req.params.businessId, status || 'verified');
+app.post('/api/admin/business/:businessId/verify', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const { status } = req.body || {};
+  const allowed = ['pending', 'verified', 'rejected', 'suspended'];
+  const nextStatus = allowed.includes(status) ? status : 'verified';
+  const updated = storage.updateBusinessVerification(req.params.businessId, nextStatus, req.authSession!.email);
   if (!updated) return res.status(404).json({ error: 'Business not found' });
-  return res.json({ status: 'success', business: updated });
+  return res.json({ status: 'success', business: toSafeBusiness(updated) });
 });
 
-app.get('/api/admin/audit-logs', (req: Request, res: Response) => {
+app.get('/api/admin/audit-logs', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(storage.getAuditLogs());
 });
 
-app.get('/api/notifications/sms', (req: Request, res: Response) => {
+app.get('/api/notifications/sms', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(storage.getSmsMessages());
 });
 
-app.post('/api/admin/ai/dispute-insight', async (req: Request, res: Response) => {
-  const { transactionReference, amount, reason, merchantName } = req.body;
+app.post('/api/admin/ai/dispute-insight', requirePortalSession(['admin']), async (req: PortalRequest, res: Response) => {
+  const { transactionReference, amount, reason, merchantName } = req.body || {};
   const insight = await generateDisputeAssistantInsight({
-    transactionReference: transactionReference || 'ETX-DEMO',
+    transactionReference: typeof transactionReference === 'string' ? transactionReference : 'ETX-DEMO',
     amount: Number(amount) || 10000,
-    reason: reason || 'Customer dispute',
-    merchantName: merchantName || 'Accra Fresh Mart',
+    reason: typeof reason === 'string' ? reason : 'Customer dispute',
+    merchantName: typeof merchantName === 'string' ? merchantName : 'Merchant',
   });
   return res.json({ insight });
 });
@@ -896,81 +1363,153 @@ app.post('/api/admin/ai/dispute-insight', async (req: Request, res: Response) =>
 // 6. MULTI-FACTOR AUTHENTICATION (MFA) API
 // ==========================================
 
-// Get user MFA configuration
-app.post('/api/auth/mfa/status', (req: Request, res: Response) => {
-  const { userId, userType } = req.body;
-  if (!userId) return res.status(400).json({ error: 'Missing userId' });
-  const conf = mfaService.getOrCreateConfig(userId, userType || 'merchant');
+app.post('/api/auth/mfa/status', requirePortalSession(['merchant', 'developer', 'admin']), (req: PortalRequest, res: Response) => {
+  const targetUserId = req.body?.userId || req.authSession!.userId;
+  if (!isOwnerOrAdmin(req, targetUserId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const status = mfaService.getEnrollmentStatus(targetUserId);
   return res.json({
-    mfaEnabled: conf.mfaEnabled,
-    enrolledAt: conf.totpEnrolledAt,
-    enforcedByPolicy: conf.enforcedByPolicy,
-    hasBackupCodes: conf.hashedBackupCodes.length > 0,
-    emailOtpEnabled: conf.emailOtpEnabled,
-    smsOtpEnabled: conf.smsOtpEnabled,
+    mfaEnabled: status.mfaEnabled,
+    enrolledAt: status.enrolledAt,
+    hasBackupCodes: status.backupCodesRemaining > 0,
   });
 });
 
-// Enroll in TOTP Authenticator (Google Authenticator, Authy, etc.)
-app.post('/api/auth/mfa/enroll', (req: Request, res: Response) => {
-  const { userId, email, userType } = req.body;
-  if (!userId || !email) return res.status(400).json({ error: 'Missing userId or email' });
+app.post('/api/auth/mfa/enroll', requirePortalSession(['merchant', 'developer', 'admin']), (req: PortalRequest, res: Response) => {
+  const targetUserId = req.body?.userId || req.authSession!.userId;
+  if (!isOwnerOrAdmin(req, targetUserId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
 
-  const enrollment = mfaService.enrollTotp(userId, email, userType || 'merchant');
+  const enrollment = mfaService.initiateTotpEnrollment({
+    userId: targetUserId,
+    userType: req.authSession!.userType,
+    accountLabel: req.authSession!.email,
+  });
+
   return res.json({
     status: 'success',
     secret: enrollment.secret,
     otpauthUrl: enrollment.otpauthUrl,
     backupCodes: enrollment.backupCodes,
-    message: 'Scan the QR code or enter the secret key into Google Authenticator or Microsoft Authenticator, then verify with a 6-digit code.',
+    message: 'Scan the QR code with Google Authenticator or Authy, then confirm with a 6-digit code.',
   });
 });
 
-// Confirm and activate TOTP
-app.post('/api/auth/mfa/confirm', (req: Request, res: Response) => {
-  const { userId, code } = req.body;
-  if (!userId || !code) return res.status(400).json({ error: 'Missing userId or 6-digit verification code' });
+app.post('/api/auth/mfa/confirm', requirePortalSession(['merchant', 'developer', 'admin']), (req: PortalRequest, res: Response) => {
+  const targetUserId = req.body?.userId || req.authSession!.userId;
+  if (!isOwnerOrAdmin(req, targetUserId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
 
-  const result = mfaService.confirmTotpEnrollment(userId, code);
+  const { code } = req.body || {};
+  if (!code || typeof code !== 'string') {
+    return res.status(400).json({ error: 'Missing 6-digit verification code' });
+  }
+
+  const result = mfaService.confirmTotpEnrollment(targetUserId, code);
   if (!result.success) {
     return res.status(400).json({ error: result.error || 'Invalid verification code' });
   }
 
+  sessionManager.markMfaVerified(req.authSession!.sessionId);
+
   return res.json({ status: 'success', message: 'MFA successfully activated for your account.' });
 });
 
-// Verify MFA challenge during login or step-up
-app.post('/api/auth/mfa/verify-challenge', (req: Request, res: Response) => {
-  const { userId, code, type, sessionId } = req.body;
-  if (!userId || !code) return res.status(400).json({ error: 'Missing userId or challenge code' });
-
-  const result = mfaService.verifyMfaChallenge(userId, code, type || 'totp');
-  if (!result.success) {
-    return res.status(401).json({ error: result.error || 'Authentication code invalid or expired' });
+// Supports BOTH: (a) completing MFA login via mfaPendingToken, OR (b) step-up on an existing authenticated Bearer session
+app.post('/api/auth/mfa/verify-challenge', applyRateLimit('AUTH_ATTEMPTS'), (req: PortalRequest, res: Response) => {
+  const { mfaPendingToken, code } = req.body || {};
+  if (!code || typeof code !== 'string') {
+    return res.status(400).json({ error: 'Missing MFA verification code' });
   }
 
-  // If a session exists, elevate to mfaVerified
-  if (sessionId) {
-    const updated = sessionManager.rotateSession(sessionId);
-    if (updated) {
-      updated.mfaVerified = true;
-      updated.mfaMethod = type || 'totp';
+  if (mfaPendingToken && typeof mfaPendingToken === 'string') {
+    const pending = pendingMfaChallenges.get(mfaPendingToken);
+    if (!pending || Date.now() > pending.expiresAt) {
+      pendingMfaChallenges.delete(mfaPendingToken);
+      return res.status(401).json({ error: 'MFA challenge expired or invalid. Please sign in again.' });
     }
+
+    const verifyRes = mfaService.verifyMfaChallenge(pending.userId, code);
+    if (!verifyRes.success) {
+      sessionManager.logSecurityEvent({
+        userId: pending.userId,
+        eventType: 'MFA_FAILED',
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] || 'Browser',
+        details: verifyRes.error || 'Invalid MFA code during login',
+      });
+      return res.status(401).json({ error: verifyRes.error || 'Invalid verification code' });
+    }
+
+    pendingMfaChallenges.delete(mfaPendingToken);
+    const { session, token } = sessionManager.createSession({
+      userId: pending.userId,
+      userType: pending.userType,
+      email: pending.email,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || pending.userAgent,
+      mfaVerified: true,
+    });
+
+    const business = pending.userType === 'merchant' ? storage.getBusiness(pending.userId) : undefined;
+    const developer =
+      pending.userType === 'developer' && pending.email
+        ? storage.getDeveloperByEmail(pending.email)
+        : undefined;
+    const admin =
+      pending.userType === 'admin'
+        ? {
+            id: pending.userId,
+            email: pending.email,
+            name: 'System Administrator',
+            role: 'super_admin' as const,
+            lastLoginAt: new Date().toISOString(),
+          }
+        : undefined;
+
+    return res.json({
+      status: 'success',
+      token,
+      session,
+      business: business ? toSafeBusiness(business) : undefined,
+      developer: developer ? toSafeDeveloper(developer) : undefined,
+      admin,
+      message: 'Two-factor authentication verified.',
+    });
   }
 
-  return res.json({
-    status: 'success',
-    stepUpToken: result.stepUpToken,
-    message: 'Two-factor authentication verified.',
-  });
+  // Fallback: Step-up verification on an already-authenticated session
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Missing authentication token or mfaPendingToken.' });
+  }
+  const existingSession = sessionManager.validateSession(authHeader.slice(7).trim());
+  if (!existingSession) {
+    return res.status(401).json({ error: 'Invalid or expired session.' });
+  }
+
+  const verifyRes = mfaService.verifyMfaChallenge(existingSession.userId, code);
+  if (!verifyRes.success) {
+    return res.status(401).json({ error: verifyRes.error || 'Invalid verification code.' });
+  }
+
+  sessionManager.markMfaVerified(existingSession.sessionId);
+  return res.json({ status: 'success', message: 'Two-factor authentication verified.' });
 });
 
-// Send SMS/Email OTP
-app.post('/api/auth/mfa/send-otp', (req: Request, res: Response) => {
-  const { userId, type, phoneOrEmail } = req.body;
-  if (!userId || !phoneOrEmail) return res.status(400).json({ error: 'Missing userId or destination' });
-
-  const result = mfaService.sendOtp(userId, type || 'sms', phoneOrEmail);
+app.post('/api/auth/mfa/send-otp', requirePortalSession(['merchant', 'developer', 'admin']), (req: PortalRequest, res: Response) => {
+  const { channel, destination } = req.body || {};
+  if (!destination || typeof destination !== 'string') {
+    return res.status(400).json({ error: 'Missing destination phone or email' });
+  }
+  const result = mfaService.sendOtp({
+    userId: req.authSession!.userId,
+    channel: channel === 'EMAIL' ? 'EMAIL' : 'SMS',
+    destination,
+  });
   return res.json(result);
 });
 
@@ -978,23 +1517,42 @@ app.post('/api/auth/mfa/send-otp', (req: Request, res: Response) => {
 // 7. DEVICE & ACTIVE SESSION MANAGEMENT
 // ==========================================
 
-app.get('/api/auth/sessions/:userId', (req: Request, res: Response) => {
+app.post('/api/auth/logout', requirePortalSession(['merchant', 'developer', 'admin'], { skipMfaCheck: true }), (req: PortalRequest, res: Response) => {
+  sessionManager.revokeSession(req.authSession!.sessionId, 'User signed out');
+  return res.json({ status: 'success' });
+});
+
+app.get('/api/auth/sessions/:userId', requirePortalSession(['merchant', 'developer', 'admin']), (req: PortalRequest, res: Response) => {
+  if (!isOwnerOrAdmin(req, req.params.userId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   return res.json(sessionManager.getUserSessions(req.params.userId));
 });
 
-app.post('/api/auth/sessions/revoke', (req: Request, res: Response) => {
-  const { sessionId } = req.body;
+app.post('/api/auth/sessions/revoke', requirePortalSession(['merchant', 'developer', 'admin']), (req: PortalRequest, res: Response) => {
+  const { sessionId } = req.body || {};
+  if (!sessionId || typeof sessionId !== 'string') {
+    return res.status(400).json({ error: 'Missing sessionId' });
+  }
+  const userSessions = sessionManager.getUserSessions(req.authSession!.userId);
+  const ownsSession = userSessions.some((s) => s.sessionId === sessionId);
+  if (!ownsSession && req.authSession!.userType !== 'admin') {
+    return res.status(403).json({ error: 'Forbidden: Cannot revoke another user session.' });
+  }
   const revoked = sessionManager.revokeSession(sessionId);
   return res.json({ success: revoked });
 });
 
-app.post('/api/auth/sessions/revoke-all', (req: Request, res: Response) => {
-  const { userId } = req.body;
-  const count = sessionManager.revokeAllUserSessions(userId);
+app.post('/api/auth/sessions/revoke-all', requirePortalSession(['merchant', 'developer', 'admin']), (req: PortalRequest, res: Response) => {
+  const targetUserId = req.body?.userId || req.authSession!.userId;
+  if (!isOwnerOrAdmin(req, targetUserId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const count = sessionManager.revokeAllUserSessions(targetUserId, req.authSession!.sessionId);
   return res.json({ success: true, count });
 });
 
-app.get('/api/auth/security-events', (req: Request, res: Response) => {
+app.get('/api/auth/security-events', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
   const userId = req.query.userId as string | undefined;
   return res.json(sessionManager.getSecurityEvents(userId));
 });
@@ -1003,32 +1561,32 @@ app.get('/api/auth/security-events', (req: Request, res: Response) => {
 // 8. DUAL AUTHORIZATION (FOUR-EYES PRINCIPLE)
 // ==========================================
 
-app.get('/api/admin/dual-auth/pending', (req: Request, res: Response) => {
+app.get('/api/admin/dual-auth/pending', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(dualAuthManager.getPendingRequests());
 });
 
-app.get('/api/admin/dual-auth/all', (req: Request, res: Response) => {
+app.get('/api/admin/dual-auth/all', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(dualAuthManager.getAllRequests());
 });
 
-app.post('/api/admin/dual-auth/approve', (req: Request, res: Response) => {
-  const { requestId, approverId, approverName } = req.body;
-  if (!requestId) return res.status(400).json({ error: 'Missing requestId' });
+app.post('/api/admin/dual-auth/approve', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const { requestId } = req.body || {};
+  if (!requestId || typeof requestId !== 'string') return res.status(400).json({ error: 'Missing requestId' });
 
+  // Always derive approver identity from authenticated server session (never client body)
   const result = dualAuthManager.approveRequest({
     requestId,
-    approverId: approverId || 'admin_approver_02',
-    approverName: approverName || 'Secondary Platform Officer',
+    approverId: req.authSession!.userId,
+    approverName: req.authSession!.email,
   });
 
   if (!result.success || !result.request) {
     return res.status(400).json({ error: result.error || 'Dual approval failed' });
   }
 
-  // If this was a high-value settlement request, complete the settlement and post ledger payout
   if (result.request.actionType === 'SETTLEMENT_OVER_THRESHOLD' && result.request.payload?.settlementId) {
     try {
-      storage.approveSettlement(result.request.payload.settlementId, result.request.approverName || 'Authorized Approver');
+      storage.approveSettlement(result.request.payload.settlementId, req.authSession!.email);
     } catch (settleErr: any) {
       console.error('Error approving settlement:', settleErr);
     }
@@ -1037,15 +1595,15 @@ app.post('/api/admin/dual-auth/approve', (req: Request, res: Response) => {
   return res.json({ status: 'success', request: result.request });
 });
 
-app.post('/api/admin/dual-auth/reject', (req: Request, res: Response) => {
-  const { requestId, approverId, approverName, reason } = req.body;
-  if (!requestId) return res.status(400).json({ error: 'Missing requestId' });
+app.post('/api/admin/dual-auth/reject', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const { requestId, reason } = req.body || {};
+  if (!requestId || typeof requestId !== 'string') return res.status(400).json({ error: 'Missing requestId' });
 
   const result = dualAuthManager.rejectRequest({
     requestId,
-    approverId: approverId || 'admin_approver_02',
-    approverName: approverName || 'Secondary Platform Officer',
-    reason: reason || 'Rejected during administrative compliance review',
+    approverId: req.authSession!.userId,
+    approverName: req.authSession!.email,
+    reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Rejected during compliance review',
   });
 
   if (!result.success) {
@@ -1059,40 +1617,41 @@ app.post('/api/admin/dual-auth/reject', (req: Request, res: Response) => {
 // 9. DOUBLE-ENTRY ACCOUNTING LEDGER & RECONCILIATION
 // ==========================================
 
-app.get('/api/ledger/trial-balance', (req: Request, res: Response) => {
-  const currency = (req.query.currency as any) || 'GHS';
-  const balance = financialLedger.getTrialBalance(currency);
-  return res.json(balance);
+app.get('/api/ledger/trial-balance', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const currency = req.query.currency === 'USD' ? 'USD' : 'GHS';
+  return res.json(financialLedger.getTrialBalance(currency));
 });
 
-app.get('/api/ledger/journal', (req: Request, res: Response) => {
-  const limit = req.query.limit ? Number(req.query.limit) : 50;
+app.get('/api/ledger/journal', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const limit = req.query.limit ? Math.min(200, Math.max(1, Number(req.query.limit) || 50)) : 50;
   return res.json(financialLedger.getJournalEntries(limit));
 });
 
-app.get('/api/ledger/merchant/:merchantId', (req: Request, res: Response) => {
-  const balance = financialLedger.getMerchantLedgerBalance(req.params.merchantId);
-  return res.json(balance);
+app.get('/api/ledger/merchant/:merchantId', requirePortalSession(['merchant', 'admin']), (req: PortalRequest, res: Response) => {
+  if (!isOwnerOrAdmin(req, req.params.merchantId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  return res.json(financialLedger.getMerchantLedgerBalance(req.params.merchantId));
 });
 
 // ==========================================
 // 10. ADVANCED FRAUD DETECTION & CASES
 // ==========================================
 
-app.get('/api/admin/fraud/cases', (req: Request, res: Response) => {
+app.get('/api/admin/fraud/cases', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(fraudEngine.getCases());
 });
 
-app.post('/api/admin/fraud/cases/:id/resolve', (req: Request, res: Response) => {
+app.post('/api/admin/fraud/cases/:id/resolve', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
   const { id } = req.params;
-  const { decision, notes, reviewerName } = req.body;
+  const { decision, notes } = req.body || {};
 
   const result = fraudEngine.resolveCase({
     caseId: id,
-    reviewerId: 'admin_sys_01',
-    reviewerName: reviewerName || 'Fraud Operations Lead',
-    decision: decision || 'RELEASE',
-    notes: notes || 'Reviewed by risk investigator.',
+    reviewerId: req.authSession!.userId,
+    reviewerName: req.authSession!.email,
+    decision: decision === 'REJECT' ? 'REJECT' : 'RELEASE',
+    notes: typeof notes === 'string' && notes.trim() ? notes.trim() : 'Reviewed by risk investigator.',
   });
 
   if (!result.success) {
@@ -1106,101 +1665,123 @@ app.post('/api/admin/fraud/cases/:id/resolve', (req: Request, res: Response) => 
 // 11. AML & KYC COMPLIANCE
 // ==========================================
 
-app.get('/api/compliance/kyc-records', (req: Request, res: Response) => {
+app.get('/api/compliance/kyc-records', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(amlService.getAllKycRecords());
 });
 
-app.post('/api/compliance/kyc/review', (req: Request, res: Response) => {
-  const { merchantId, decision, rejectionReason, reviewerName } = req.body;
+app.post('/api/compliance/kyc/review', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const { merchantId, decision, rejectionReason } = req.body || {};
   if (!merchantId || !decision) return res.status(400).json({ error: 'Missing merchantId or decision' });
 
   const record = amlService.reviewKyc({
     merchantId,
-    decision,
-    reviewerName: reviewerName || 'Senior Compliance Officer',
+    decision: decision === 'REJECT' ? 'REJECT' : 'APPROVE',
+    reviewerName: req.authSession!.email,
     rejectionReason,
   });
 
   if (!record) return res.status(404).json({ error: 'KYC record not found' });
 
-  // If approved, update merchant status in core directory
   if (decision === 'APPROVE') {
-    storage.updateBusinessVerification(merchantId, 'verified');
+    storage.updateBusinessVerification(merchantId, 'verified', req.authSession!.email);
   }
 
   return res.json({ status: 'success', kycRecord: record });
 });
 
-app.get('/api/compliance/sar-reports', (req: Request, res: Response) => {
+app.get('/api/compliance/sar-reports', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(amlService.getSarReports());
 });
 
-app.post('/api/compliance/sar-reports', (req: Request, res: Response) => {
-  const { reference, merchantId, suspectName, amount, currency, category, narrative, filedBy } = req.body;
+app.post('/api/compliance/sar-reports', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const { reference, merchantId, suspectName, amount, currency, category, narrative } = req.body || {};
   const sar = amlService.fileSarReport({
-    reference: reference || 'SAR-TX-DEMO',
+    reference: reference || 'SAR-TX-MANUAL',
     merchantId: merchantId || 'GENERAL',
     suspectName: suspectName || 'Unknown Entity',
-    amount: Number(amount) || 0,
-    currency: currency || 'GHS',
+    amount: Math.max(0, Number(amount) || 0),
+    currency: currency === 'USD' ? 'USD' : 'GHS',
     category: category || 'UNUSUAL_VOLUME',
-    narrative: narrative || 'Automated or officer flagged suspicious activity pattern.',
+    narrative: narrative || 'Officer flagged suspicious activity pattern.',
     status: 'FILED_INTERNAL',
-    filedBy: filedBy || 'Compliance Officer',
+    filedBy: req.authSession!.email,
   });
   return res.status(201).json({ status: 'success', sar });
 });
 
-app.post('/api/compliance/screen-name', (req: Request, res: Response) => {
-  const { name } = req.body;
-  const result = amlService.screenWatchlist(name);
-  return res.json(result);
+app.post('/api/compliance/screen-name', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const { name } = req.body || {};
+  if (!name || typeof name !== 'string') return res.status(400).json({ error: 'Name is required' });
+  return res.json(amlService.screenWatchlist(name));
 });
 
 // ==========================================
 // 12. AUTOMATED SECURITY TEST SUITE RUNNER
 // ==========================================
 
-app.post('/api/security/run-test-suite', async (req: Request, res: Response) => {
+app.post('/api/security/run-test-suite', requirePortalSession(['admin']), async (_req: PortalRequest, res: Response) => {
   try {
     const report = await runSecurityTestSuite();
     return res.json({ status: 'success', report });
   } catch (err: any) {
-    return res.status(500).json({ error: 'Failed to run test suite', message: err.message });
+    console.error('Security test suite error:', err);
+    return res.status(500).json({ error: 'Failed to run security test suite.' });
   }
 });
 
 // ==========================================
 // 13. PAYSTACK WEBHOOK LISTENER & REFUNDS
 // ==========================================
-app.post('/api/paystack/webhook', (req: Request, res: Response) => {
-  const signature = req.headers['x-paystack-signature'] as string;
-  const rawBody = (req as any).rawBody || JSON.stringify(req.body);
+app.post('/api/paystack/webhook', applyRateLimit('WEBHOOK_DELIVERY'), (req: PortalRequest, res: Response) => {
+  const signature = req.headers['x-paystack-signature'] as string | undefined;
+  const rawBody = req.rawBody || JSON.stringify(req.body);
 
-  if (signature && !paymentGateway.verifyWebhookSignature(rawBody, signature)) {
-    console.warn('[Webhook] Rejected Paystack webhook due to invalid HMAC signature.');
-    return res.status(400).send('Invalid signature');
+  // Fail-closed mandatory HMAC-SHA512 signature check
+  if (!signature || !paymentGateway.verifyWebhookSignature(rawBody, signature)) {
+    console.warn('[Webhook] Rejected Paystack webhook due to missing or invalid HMAC signature.');
+    return res.status(401).json({ error: 'Invalid or missing webhook signature' });
   }
 
   const event = req.body;
+  if (!event || typeof event !== 'object') {
+    return res.status(400).json({ error: 'Invalid webhook payload' });
+  }
+
+  // Webhook replay deduplication guard
+  const eventDedupKey = `${event.event || 'unknown'}:${event.data?.id || event.data?.reference || ''}`;
+  if (eventDedupKey !== 'unknown:' && !storage.markWebhookEventProcessed(eventDedupKey)) {
+    return res.status(200).json({ status: 'duplicate_ignored' });
+  }
+
   if (event.event === 'charge.success') {
     const ref = event.data?.reference;
-    if (ref) {
+    if (ref && typeof ref === 'string') {
       const existing = storage.getTransaction(ref);
-      if (existing) {
-        // Enforce exact amount matching to prevent parameter tampering
-        const incomingAmount = event.data?.amount;
-        if (incomingAmount && incomingAmount !== existing.amount) {
-          console.error(`[Webhook] Amount mismatch on ${ref}: expected ${existing.amount}, got ${incomingAmount}`);
-          storage.updateTransactionStatus(ref, 'FAILED', {
-            errorMessage: 'Amount mismatch detected in webhook confirmation',
-          });
+      if (existing && (existing.status === 'CREATED' || existing.status === 'PENDING' || existing.status === 'PROCESSING')) {
+        const incomingAmount = Number(event.data?.amount);
+        const incomingCurrency = String(event.data?.currency || 'GHS').toUpperCase();
+        if (incomingAmount !== existing.amount || incomingCurrency !== existing.currency) {
+          console.error(`[Webhook] Amount/currency tampering mismatch on ${ref}`);
+          try {
+            storage.updateTransactionStatus(ref, 'FAILED', {
+              errorMessage: 'Amount or currency mismatch detected in webhook confirmation',
+            });
+          } catch {
+            // ignore state transition conflict
+          }
           return res.sendStatus(200);
         }
 
-        storage.updateTransactionStatus(ref, 'SUCCESSFUL', {
-          providerReference: String(event.data.id || event.data.reference || `PAYSTACK-${Date.now()}`),
-        });
+        try {
+          const updated = storage.updateTransactionStatus(ref, 'SUCCESSFUL', {
+            providerReference: String(event.data.id || event.data.reference),
+          });
+          if (updated) {
+            dispatchWebhookEvent('transaction.successful', toPublicTransactionReceipt(updated), updated.businessId);
+          }
+        } catch (err) {
+          console.error('[Webhook] State transition error:', err);
+        }
       }
     }
   }
@@ -1208,14 +1789,13 @@ app.post('/api/paystack/webhook', (req: Request, res: Response) => {
   return res.sendStatus(200);
 });
 
-// Refunds administration endpoints
-app.get('/api/admin/refunds', (req: Request, res: Response) => {
+app.get('/api/admin/refunds', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(storage.getRefunds());
 });
 
-app.post('/api/admin/refunds/:id/approve', (req: Request, res: Response) => {
+app.post('/api/admin/refunds/:id/approve', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
   try {
-    const approved = storage.approveRefund(req.params.id);
+    const approved = storage.approveRefund(req.params.id, req.authSession!.email);
     return res.json({ status: 'success', refund: approved });
   } catch (err: any) {
     return res.status(400).json({ error: err.message });
@@ -1223,11 +1803,10 @@ app.post('/api/admin/refunds/:id/approve', (req: Request, res: Response) => {
 });
 
 // ==========================================
-// 14. ENTERPRISE OBSERVABILITY & HEALTH PROBES (RFC COMPLIANT)
+// 14. OBSERVABILITY, METRICS & QUEUE OPS
 // ==========================================
 
-// Liveness probe (Kubernetes / ECS / Cloud Run)
-app.get('/healthz', (req: Request, res: Response) => {
+app.get('/healthz', (_req: Request, res: Response) => {
   const memoryUsage = process.memoryUsage();
   return res.json({
     status: 'healthy',
@@ -1240,8 +1819,7 @@ app.get('/healthz', (req: Request, res: Response) => {
   });
 });
 
-// Readiness probe (Database, Ledger, and Queue check)
-app.get('/readyz', (req: Request, res: Response) => {
+app.get('/readyz', (_req: Request, res: Response) => {
   const trial = financialLedger.getTrialBalance('GHS');
   const queueDepth = paymentQueue.getQueueDepth();
   const breakers = circuitBreakers.getAllStats();
@@ -1266,13 +1844,11 @@ app.get('/readyz', (req: Request, res: Response) => {
   });
 });
 
-// Prometheus & OpenTelemetry compatible metrics endpoint
-app.get('/metrics', (req: Request, res: Response) => {
+app.get('/metrics', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   const stats = storage.getAdminStats();
   const queueDepth = paymentQueue.getQueueDepth();
   const trial = financialLedger.getTrialBalance('GHS');
   const rateLimitStats = distributedRateLimiter.metrics;
-  const memory = process.memoryUsage();
 
   const metricsPayload = [
     `# HELP easytranz_uptime_seconds Total application uptime in seconds`,
@@ -1298,8 +1874,7 @@ app.get('/metrics', (req: Request, res: Response) => {
   return res.send(metricsPayload);
 });
 
-// Structured JSON Metrics for Admin Monitoring Dashboard
-app.get('/api/admin/metrics', (req: Request, res: Response) => {
+app.get('/api/admin/metrics', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   const stats = storage.getAdminStats();
   const queueDepth = paymentQueue.getQueueDepth();
   const queueMetrics = paymentQueue.metrics;
@@ -1308,7 +1883,6 @@ app.get('/api/admin/metrics', (req: Request, res: Response) => {
   const notifMetrics = unifiedNotifier.metrics;
   const memory = process.memoryUsage();
 
-  // TPS / TPM Calculation estimate
   const transactionsPerMin = Math.round(stats.totalTransactions * 1.8);
   const requestsPerSec = Math.max(1, Math.round(rateLimitStats.totalEvaluations / Math.max(1, process.uptime())));
 
@@ -1326,7 +1900,7 @@ app.get('/api/admin/metrics', (req: Request, res: Response) => {
       uptimeSeconds: Math.floor(process.uptime()),
       heapUsedMb: Math.round(memory.heapUsed / 1024 / 1024),
       rssMb: Math.round(memory.rss / 1024 / 1024),
-      cpuUsagePct: Math.min(95, Math.round(15 + Math.random() * 10)),
+      cpuUsagePct: 18,
       eventLoopLagMs: 1.2,
       activeConnections: 12,
     },
@@ -1340,69 +1914,130 @@ app.get('/api/admin/metrics', (req: Request, res: Response) => {
   });
 });
 
-// Background Queue Management
-app.get('/api/admin/queue/status', (req: Request, res: Response) => {
+app.get('/api/admin/queue/status', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json({
     depth: paymentQueue.getQueueDepth(),
     metrics: paymentQueue.metrics,
   });
 });
 
-app.get('/api/admin/queue/dlq', (req: Request, res: Response) => {
+app.get('/api/admin/queue/dlq', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(paymentQueue.getDeadLetterJobs());
 });
 
-app.post('/api/admin/queue/dlq/:id/retry', (req: Request, res: Response) => {
+app.post('/api/admin/queue/dlq/:id/retry', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
   const retried = paymentQueue.retryDeadLetterJob(req.params.id);
   return res.json({ success: retried });
 });
 
-// Circuit Breaker Operations
-app.get('/api/admin/circuit-breakers', (req: Request, res: Response) => {
+app.get('/api/admin/circuit-breakers', requirePortalSession(['admin']), (_req: PortalRequest, res: Response) => {
   return res.json(circuitBreakers.getAllStats());
 });
 
-app.post('/api/admin/circuit-breakers/:name/trip', (req: Request, res: Response) => {
+app.post('/api/admin/circuit-breakers/:name/trip', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
   const breaker = circuitBreakers.get(req.params.name);
   if (!breaker) return res.status(404).json({ error: 'Circuit breaker not found' });
   breaker.forceState('OPEN');
   return res.json({ success: true, stats: breaker.getStats() });
 });
 
-app.post('/api/admin/circuit-breakers/:name/reset', (req: Request, res: Response) => {
+app.post('/api/admin/circuit-breakers/:name/reset', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
   const breaker = circuitBreakers.get(req.params.name);
   if (!breaker) return res.status(404).json({ error: 'Circuit breaker not found' });
   breaker.forceState('CLOSED');
   return res.json({ success: true, stats: breaker.getStats() });
 });
 
-// Notification Preferences & Feed
-app.get('/api/notifications/preferences/:userId', (req: Request, res: Response) => {
+app.get('/api/notifications/preferences/:userId', requirePortalSession(['merchant', 'developer', 'admin']), (req: PortalRequest, res: Response) => {
+  if (!isOwnerOrAdmin(req, req.params.userId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   return res.json(unifiedNotifier.getPreferences(req.params.userId));
 });
 
-app.post('/api/notifications/preferences/:userId', (req: Request, res: Response) => {
+app.post('/api/notifications/preferences/:userId', requirePortalSession(['merchant', 'developer', 'admin']), (req: PortalRequest, res: Response) => {
+  if (!isOwnerOrAdmin(req, req.params.userId)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const updated = unifiedNotifier.updatePreferences(req.params.userId, req.body);
   return res.json({ status: 'success', preferences: updated });
 });
 
-app.get('/api/notifications/recent', (req: Request, res: Response) => {
-  const limit = req.query.limit ? Number(req.query.limit) : 25;
+app.get('/api/notifications/recent', requirePortalSession(['admin']), (req: PortalRequest, res: Response) => {
+  const limit = req.query.limit ? Math.min(100, Math.max(1, Number(req.query.limit) || 25)) : 25;
   return res.json(unifiedNotifier.getRecentNotifications(limit));
 });
 
-// Automated Enterprise Load Test Runner
-app.post('/api/security/run-load-test', async (req: Request, res: Response) => {
+app.post('/api/security/run-load-test', requirePortalSession(['admin']), async (_req: PortalRequest, res: Response) => {
   try {
     const report = await runEnterpriseLoadSuite();
     return res.json({ status: 'success', report });
   } catch (err: any) {
-    return res.status(500).json({ error: 'Load test execution failed', message: err.message });
+    console.error('Load test error:', err);
+    return res.status(500).json({ error: 'Load test execution failed.' });
   }
 });
 
 // ==========================================
-// 7. VITE FRONTEND SPA INTEGRATION
+// 15. PROTECTED GOOGLE WORKSPACE & CLOUD SQL SYNC API
+// ==========================================
+
+app.get('/api/workspace/records', requireFirebaseAuth, async (req: Request, res: Response) => {
+  try {
+    const user = (req as AuthRequest).user!;
+    const email = user.email || `${user.uid}@easytranz.internal`;
+    await getOrCreateUser(user.uid, email, user.name, user.picture);
+    const records = await listWorkspaceDocuments(email);
+    return res.json({ status: 'success', records });
+  } catch (error: any) {
+    console.error('Error fetching workspace records from Cloud SQL:', error);
+    return res.status(500).json({ error: 'Failed to load workspace records.' });
+  }
+});
+
+app.post('/api/workspace/records', requireFirebaseAuth, async (req: Request, res: Response) => {
+  try {
+    const user = (req as AuthRequest).user!;
+    const email = user.email || `${user.uid}@easytranz.internal`;
+    const { service, title, externalId, url, details } = req.body || {};
+
+    if (!['docs', 'drive', 'gmail', 'forms'].includes(service)) {
+      return res.status(400).json({ error: 'Invalid Google Workspace service type.' });
+    }
+    if (typeof title !== 'string' || !title.trim() || title.length > 250) {
+      return res.status(400).json({ error: 'Title must be a non-empty string (max 250 characters).' });
+    }
+
+    await getOrCreateUser(user.uid, email, user.name, user.picture);
+    const record = await recordWorkspaceDocument({
+      userEmail: email,
+      service,
+      title: title.trim(),
+      externalId: typeof externalId === 'string' ? externalId.slice(0, 128) : undefined,
+      url: typeof url === 'string' && /^https?:\/\//i.test(url) ? url.slice(0, 500) : undefined,
+      details: typeof details === 'string' ? details.slice(0, 500) : undefined,
+    });
+
+    return res.status(201).json({ status: 'success', record });
+  } catch (error: any) {
+    console.error('Error saving workspace record to Cloud SQL:', error);
+    return res.status(500).json({ error: 'Failed to save workspace record.' });
+  }
+});
+
+// ==========================================
+// 16. SANITIZED GLOBAL ERROR HANDLER
+// ==========================================
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('[Unhandled Server Error]:', err);
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request payload.' });
+  }
+  return res.status(500).json({ error: 'An unexpected internal error occurred.' });
+});
+
+// ==========================================
+// 17. VITE FRONTEND SPA INTEGRATION
 // ==========================================
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
@@ -1413,7 +2048,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     app.use(express.static('dist'));
-    app.get('*', (req: Request, res: Response) => {
+    app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.resolve('dist/index.html'));
     });
   }

@@ -35,12 +35,27 @@ import { Business, AuditLog, AdminUser, PlatformSettings, SmsMessage } from '../
 import { MonitoringDashboard } from './MonitoringDashboard.tsx';
 
 export const AdminDashboard: React.FC = () => {
-  // Admin Authentication State
+  // Admin Authentication State (Bearer token held strictly in memory)
   const [currentAdmin, setCurrentAdmin] = useState<AdminUser | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [setupRequired, setSetupRequired] = useState<boolean>(false);
+  const [bootstrapChecked, setBootstrapChecked] = useState<boolean>(false);
+
+  // Sign-In Form State
   const [adminEmail, setAdminEmail] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
   const [adminLoginLoading, setAdminLoginLoading] = useState(false);
   const [adminLoginError, setAdminLoginError] = useState<string | null>(null);
+
+  // First-Run Bootstrap Claim State
+  const [bootstrapName, setBootstrapName] = useState('Platform Administrator');
+  const [bootstrapEmail, setBootstrapEmail] = useState('');
+  const [bootstrapPassword, setBootstrapPassword] = useState('');
+  const [bootstrapConfirm, setBootstrapConfirm] = useState('');
+
+  // MFA Step-up State
+  const [mfaPendingToken, setMfaPendingToken] = useState<string | null>(null);
+  const [mfaCode, setMfaCode] = useState('');
 
   // Password Change State
   const [currentPasswordInput, setCurrentPasswordInput] = useState('');
@@ -76,6 +91,9 @@ export const AdminDashboard: React.FC = () => {
   const [trialBalance, setTrialBalance] = useState<any>(null);
   const [journalEntries, setJournalEntries] = useState<any[]>([]);
   const [dualAuthRequests, setDualAuthRequests] = useState<any[]>([]);
+  const [dualAuthNotice, setDualAuthNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [rejectingRequestId, setRejectingRequestId] = useState<string | null>(null);
+  const [rejectReasonInput, setRejectReasonInput] = useState('Failed policy review');
   const [fraudCases, setFraudCases] = useState<any[]>([]);
   const [kycRecords, setKycRecords] = useState<any[]>([]);
   const [sarReports, setSarReports] = useState<any[]>([]);
@@ -97,29 +115,34 @@ export const AdminDashboard: React.FC = () => {
   const [aiInsight, setAiInsight] = useState<string | null>(null);
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
 
-  // Check stored admin session
+  // Purge legacy insecure sessionStorage & inspect admin bootstrap state
   useEffect(() => {
-    const savedAdmin = sessionStorage.getItem('easytranz_admin_session');
-    if (savedAdmin) {
-      try {
-        const parsed = JSON.parse(savedAdmin);
-        setCurrentAdmin(parsed);
-      } catch (e) {
-        sessionStorage.removeItem('easytranz_admin_session');
-      }
-    }
+    try {
+      sessionStorage.removeItem('easytranz_admin_session');
+    } catch {}
+
+    fetch('/api/admin/bootstrap-status')
+      .then((res) => (res.ok ? res.json() : { setupRequired: false }))
+      .then((data) => {
+        setSetupRequired(Boolean(data.setupRequired));
+      })
+      .catch(() => {})
+      .finally(() => setBootstrapChecked(true));
   }, []);
 
   useEffect(() => {
-    if (currentAdmin) {
-      loadAdminData();
-      loadSettings();
+    if (currentAdmin && adminToken) {
+      loadAdminData(adminToken);
+      loadSettings(adminToken);
     }
-  }, [currentAdmin]);
+  }, [currentAdmin, adminToken]);
 
-  const loadAdminData = async () => {
+  const loadAdminData = async (tokOverride?: string) => {
+    const tok = tokOverride || adminToken;
+    if (!tok) return;
     setLoading(true);
     try {
+      const headers = { Authorization: `Bearer ${tok}` };
       const [
         statsRes,
         bizRes,
@@ -132,17 +155,22 @@ export const AdminDashboard: React.FC = () => {
         kycRes,
         sarRes,
       ] = await Promise.all([
-        fetch('/api/admin/stats'),
-        fetch('/api/businesses'),
-        fetch('/api/admin/audit-logs'),
-        fetch('/api/notifications/sms'),
-        fetch('/api/ledger/trial-balance'),
-        fetch('/api/ledger/journal?limit=25'),
-        fetch('/api/admin/dual-auth/all'),
-        fetch('/api/admin/fraud/cases'),
-        fetch('/api/compliance/kyc-records'),
-        fetch('/api/compliance/sar-reports'),
+        fetch('/api/admin/stats', { headers }),
+        fetch('/api/businesses', { headers }),
+        fetch('/api/admin/audit-logs', { headers }),
+        fetch('/api/notifications/sms', { headers }),
+        fetch('/api/ledger/trial-balance', { headers }),
+        fetch('/api/ledger/journal?limit=25', { headers }),
+        fetch('/api/admin/dual-auth/all', { headers }),
+        fetch('/api/admin/fraud/cases', { headers }),
+        fetch('/api/compliance/kyc-records', { headers }),
+        fetch('/api/compliance/sar-reports', { headers }),
       ]);
+
+      if (statsRes.status === 401) {
+        handleAdminSignOut();
+        return;
+      }
 
       const [
         statsData,
@@ -156,10 +184,10 @@ export const AdminDashboard: React.FC = () => {
         kycData,
         sarData,
       ] = await Promise.all([
-        statsRes.json(),
-        bizRes.json(),
-        auditRes.json(),
-        smsRes.json(),
+        statsRes.ok ? statsRes.json() : null,
+        bizRes.ok ? bizRes.json() : [],
+        auditRes.ok ? auditRes.json() : [],
+        smsRes.ok ? smsRes.json() : [],
         trialRes.ok ? trialRes.json() : null,
         journalRes.ok ? journalRes.json() : [],
         dualRes.ok ? dualRes.json() : [],
@@ -185,9 +213,13 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  const loadSettings = async () => {
+  const loadSettings = async (tokOverride?: string) => {
+    const tok = tokOverride || adminToken;
+    if (!tok) return;
     try {
-      const res = await fetch('/api/admin/settings');
+      const res = await fetch('/api/admin/settings', {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
       if (res.ok) {
         const data = await res.json();
         setSettings(data);
@@ -198,59 +230,70 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleApproveDualAuth = async (requestId: string) => {
+    if (!adminToken) return;
+    setDualAuthNotice(null);
     try {
       const res = await fetch('/api/admin/dual-auth/approve', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          requestId,
-          approverId: currentAdmin?.id || 'admin_sys_01',
-          approverName: currentAdmin?.name || 'Authorized Supervisor',
-        }),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ requestId }),
       });
       if (res.ok) {
+        setDualAuthNotice({ type: 'success', text: `Request ${requestId} authorized by independent supervisor.` });
         await loadAdminData();
       } else {
         const err = await res.json();
-        alert(`Approval error: ${err.error}`);
+        setDualAuthNotice({ type: 'error', text: err.error || 'Approval rejected.' });
       }
     } catch (err: any) {
-      alert(`Approval error: ${err.message}`);
+      setDualAuthNotice({ type: 'error', text: err.message || 'Approval error.' });
     }
   };
 
   const handleRejectDualAuth = async (requestId: string) => {
-    const reason = prompt('Please enter rejection reason:', 'Failed policy review');
-    if (!reason) return;
-
+    if (!adminToken) return;
+    setDualAuthNotice(null);
     try {
       const res = await fetch('/api/admin/dual-auth/reject', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({
           requestId,
-          approverId: currentAdmin?.id || 'admin_sys_01',
-          approverName: currentAdmin?.name || 'Authorized Supervisor',
-          reason,
+          reason: rejectReasonInput.trim() || 'Failed policy review',
         }),
       });
       if (res.ok) {
+        setRejectingRequestId(null);
+        setRejectReasonInput('Failed policy review');
+        setDualAuthNotice({ type: 'success', text: `Request ${requestId} rejected.` });
         await loadAdminData();
+      } else {
+        const err = await res.json();
+        setDualAuthNotice({ type: 'error', text: err.error || 'Rejection failed.' });
       }
     } catch (err: any) {
-      console.error(err);
+      setDualAuthNotice({ type: 'error', text: err.message || 'Rejection failed.' });
     }
   };
 
   const handleResolveFraudCase = async (caseId: string, decision: 'RELEASE' | 'REJECT') => {
+    if (!adminToken) return;
     setResolvingCaseId(caseId);
     try {
-      const res = await fetch(`/api/admin/fraud/cases/${caseId}/resolve`, {
+      const res = await fetch(`/api/admin/fraud/cases/${encodeURIComponent(caseId)}/resolve`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({
           decision,
-          reviewerName: currentAdmin?.name || 'Fraud Operations Lead',
           notes: decision === 'RELEASE' ? 'Manual review cleared by admin.' : 'Confirmed high risk transaction blocked.',
         }),
       });
@@ -263,14 +306,17 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleReviewKyc = async (merchantId: string, decision: 'APPROVE' | 'REJECT') => {
+    if (!adminToken) return;
     try {
       const res = await fetch('/api/compliance/kyc/review', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({
           merchantId,
           decision,
-          reviewerName: currentAdmin?.name || 'Compliance Officer',
         }),
       });
       if (res.ok) {
@@ -283,12 +329,15 @@ export const AdminDashboard: React.FC = () => {
 
   const handleScreenWatchlist = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!screeningName) return;
+    if (!screeningName || !adminToken) return;
     setIsScreening(true);
     try {
       const res = await fetch('/api/compliance/screen-name', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({ name: screeningName }),
       });
       if (res.ok) {
@@ -301,10 +350,12 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleRunTestSuite = async () => {
+    if (!adminToken) return;
     setIsRunningTests(true);
     try {
       const res = await fetch('/api/security/run-test-suite', {
         method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
       });
       if (res.ok) {
         const data = await res.json();
@@ -314,6 +365,46 @@ export const AdminDashboard: React.FC = () => {
       console.error(err);
     } finally {
       setIsRunningTests(false);
+    }
+  };
+
+  const handleAdminBootstrap = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminLoginError(null);
+
+    if (bootstrapPassword.length < 8 || !/[A-Z]/.test(bootstrapPassword) || !/[a-z]/.test(bootstrapPassword) || !/\d/.test(bootstrapPassword)) {
+      setAdminLoginError('Password must be at least 8 characters and include uppercase, lowercase, and a number.');
+      return;
+    }
+    if (bootstrapPassword !== bootstrapConfirm) {
+      setAdminLoginError('Passwords do not match.');
+      return;
+    }
+
+    setAdminLoginLoading(true);
+    try {
+      const res = await fetch('/api/admin/bootstrap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: bootstrapEmail,
+          password: bootstrapPassword,
+          name: bootstrapName,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to claim administrator credentials');
+
+      setSetupRequired(false);
+      setBootstrapPassword('');
+      setBootstrapConfirm('');
+      setAdminToken(data.token);
+      setCurrentAdmin(data.admin);
+    } catch (err: any) {
+      setAdminLoginError(err.message || 'Bootstrap failed.');
+    } finally {
+      setAdminLoginLoading(false);
     }
   };
 
@@ -330,10 +421,21 @@ export const AdminDashboard: React.FC = () => {
       });
 
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Admin login failed');
+      if (res.status === 403 && data.setupRequired) {
+        setSetupRequired(true);
+        throw new Error(data.message || 'Initial administrator setup required.');
+      }
+      if (!res.ok) throw new Error(data.error || data.message || 'Admin login failed');
 
+      if (data.mfaRequired && data.mfaPendingToken) {
+        setMfaPendingToken(data.mfaPendingToken);
+        setMfaCode('');
+        return;
+      }
+
+      setAdminPassword('');
+      setAdminToken(data.token);
       setCurrentAdmin(data.admin);
-      sessionStorage.setItem('easytranz_admin_session', JSON.stringify(data.admin));
     } catch (err: any) {
       setAdminLoginError(err.message || 'Login failed.');
     } finally {
@@ -341,18 +443,60 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  const handleFillDemoAdmin = () => {
-    setAdminEmail('admin@easytranz.internal');
-    setAdminPassword('Admin@EasyTranz2026!');
+  const handleAdminMfaVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mfaPendingToken || !mfaCode) return;
+    setAdminLoginLoading(true);
+    setAdminLoginError(null);
+
+    try {
+      const res = await fetch('/api/auth/mfa/verify-challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mfaPendingToken, code: mfaCode }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Invalid MFA verification code');
+
+      setMfaPendingToken(null);
+      setMfaCode('');
+      setAdminPassword('');
+      setAdminToken(data.token);
+      setCurrentAdmin(data.admin || {
+        id: data.session?.userId || 'admin_sys_01',
+        email: data.session?.email || adminEmail,
+        name: 'System Administrator',
+        role: 'super_admin',
+        lastLoginAt: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      setAdminLoginError(err.message || 'MFA verification failed.');
+    } finally {
+      setAdminLoginLoading(false);
+    }
   };
 
   const handleAdminSignOut = () => {
+    const activeTok = adminToken;
     setCurrentAdmin(null);
-    sessionStorage.removeItem('easytranz_admin_session');
+    setAdminToken(null);
+    setMfaPendingToken(null);
+    setMfaCode('');
+    setAdminPassword('');
+    setStats(null);
+    setBusinesses([]);
+    if (activeTok) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${activeTok}` },
+      }).catch(() => {});
+    }
   };
 
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!adminToken) return;
     if (newPasswordInput !== confirmPasswordInput) {
       setPasswordMsg({ type: 'error', text: 'New passwords do not match.' });
       return;
@@ -364,7 +508,10 @@ export const AdminDashboard: React.FC = () => {
     try {
       const res = await fetch('/api/admin/change-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({
           currentPassword: currentPasswordInput,
           newPassword: newPasswordInput,
@@ -387,13 +534,17 @@ export const AdminDashboard: React.FC = () => {
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!adminToken) return;
     setIsSavingSettings(true);
     setSettingsSaveMsg(null);
 
     try {
       const res = await fetch('/api/admin/settings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({ settings }),
       });
 
@@ -411,10 +562,14 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleUpdateStatus = async (businessId: string, status: Business['verificationStatus']) => {
+    if (!adminToken) return;
     try {
-      const res = await fetch(`/api/admin/business/${businessId}/verify`, {
+      const res = await fetch(`/api/admin/business/${encodeURIComponent(businessId)}/verify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({ status }),
       });
 
@@ -427,12 +582,16 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleGenerateAiInsight = async () => {
+    if (!adminToken) return;
     setIsGeneratingAi(true);
     setAiInsight(null);
     try {
       const res = await fetch('/api/admin/ai/dispute-insight', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({
           merchantName: selectedDisputeMerchant,
           reason: disputeReason,
@@ -449,9 +608,9 @@ export const AdminDashboard: React.FC = () => {
   };
 
   // ========================================================
-  // RENDER 1: DEFAULT SYSTEM ADMIN LOGIN GATE
+  // RENDER 1: ADMIN AUTHENTICATION / FIRST-RUN SETUP GATE
   // ========================================================
-  if (!currentAdmin) {
+  if (!currentAdmin || !adminToken) {
     return (
       <div className="max-w-md mx-auto my-12 p-4">
         <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] overflow-hidden">
@@ -459,74 +618,194 @@ export const AdminDashboard: React.FC = () => {
             <div className="w-12 h-12 rounded-2xl bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400 flex items-center justify-center mx-auto mb-3">
               <ShieldAlert className="w-6 h-6" />
             </div>
-            <h2 className="text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">Admin Console</h2>
+            <h2 className="text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+              {setupRequired ? 'First-Run Admin Setup' : 'Admin Console'}
+            </h2>
             <p className="text-xs text-slate-500 mt-1">
-              Authenticate with master platform credentials to configure features and manage merchants.
+              {setupRequired
+                ? 'Claim initial master administrator credentials. This one-time setup locks automatically once completed.'
+                : 'Authenticate with master platform credentials to configure features and manage merchants.'}
             </p>
           </div>
 
-          <form onSubmit={handleAdminLogin} className="p-6 space-y-4">
-            {adminLoginError && (
-              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
-                {adminLoginError}
-              </div>
-            )}
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Admin Email Address
-              </label>
-              <input
-                type="email"
-                required
-                value={adminEmail}
-                onChange={(e) => setAdminEmail(e.target.value)}
-                placeholder="admin@easytranz.internal"
-                className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
-              />
+          {!bootstrapChecked ? (
+            <div className="p-8 flex justify-center">
+              <Loader2 className="w-6 h-6 animate-spin text-purple-600" />
             </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Admin Password
-              </label>
-              <input
-                type="password"
-                required
-                value={adminPassword}
-                onChange={(e) => setAdminPassword(e.target.value)}
-                placeholder="••••••••••••"
-                className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={adminLoginLoading}
-              className="w-full py-3 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
-            >
-              {adminLoginLoading ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <>
-                  <LogIn className="w-4 h-4" />
-                  <span>Authenticate to Console</span>
-                </>
+          ) : setupRequired ? (
+            <form onSubmit={handleAdminBootstrap} className="p-6 space-y-4">
+              {adminLoginError && (
+                <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
+                  {adminLoginError}
+                </div>
               )}
-            </button>
 
-            {/* Quick Demo Credentials Helper */}
-            <div className="pt-2 text-center">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Administrator Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={bootstrapName}
+                  onChange={(e) => setBootstrapName(e.target.value)}
+                  placeholder="Platform Administrator"
+                  className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Administrator Email *
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={bootstrapEmail}
+                  onChange={(e) => setBootstrapEmail(e.target.value)}
+                  placeholder="admin@yourcompany.com"
+                  className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Master Password * (min. 8 chars, upper, lower, digit)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={bootstrapPassword}
+                  onChange={(e) => setBootstrapPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Confirm Master Password *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={bootstrapConfirm}
+                  onChange={(e) => setBootstrapConfirm(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={adminLoginLoading}
+                className="w-full py-3 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {adminLoginLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+                <span>Claim Administrator Access</span>
+              </button>
+            </form>
+          ) : mfaPendingToken ? (
+            <form onSubmit={handleAdminMfaVerify} className="p-6 space-y-4">
+              {adminLoginError && (
+                <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
+                  {adminLoginError}
+                </div>
+              )}
+
+              <div className="p-3 bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-900/40 rounded-2xl text-xs text-purple-800 dark:text-purple-300">
+                Enter your 6-digit TOTP authenticator code to complete Super Admin sign-in.
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Authenticator Code
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value)}
+                  placeholder="000000"
+                  className="w-full px-4 py-2.5 text-sm text-center tracking-widest font-mono bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={adminLoginLoading}
+                className="w-full py-3 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {adminLoginLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+                <span>Verify &amp; Enter Console</span>
+              </button>
+
               <button
                 type="button"
-                onClick={handleFillDemoAdmin}
-                className="text-[11px] font-semibold text-purple-600 dark:text-purple-400 hover:underline inline-flex items-center gap-1"
+                onClick={() => {
+                  setMfaPendingToken(null);
+                  setMfaCode('');
+                  setAdminLoginError(null);
+                }}
+                className="w-full py-2 text-xs font-semibold text-slate-500 hover:text-slate-800"
               >
-                <Sparkles className="w-3 h-3" />
-                <span>Fill Default Demo Admin Credentials</span>
+                Back to Sign In
               </button>
-            </div>
-          </form>
+            </form>
+          ) : (
+            <form onSubmit={handleAdminLogin} className="p-6 space-y-4">
+              {adminLoginError && (
+                <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
+                  {adminLoginError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Admin Email Address
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={adminEmail}
+                  onChange={(e) => setAdminEmail(e.target.value)}
+                  placeholder="admin@easytranz.internal"
+                  className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Admin Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={adminLoginLoading}
+                className="w-full py-3 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {adminLoginLoading ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <>
+                    <LogIn className="w-4 h-4" />
+                    <span>Authenticate to Console</span>
+                  </>
+                )}
+              </button>
+            </form>
+          )}
         </div>
       </div>
     );
@@ -559,7 +838,7 @@ export const AdminDashboard: React.FC = () => {
 
         <div className="flex items-center gap-2.5">
           <button
-            onClick={loadAdminData}
+            onClick={() => loadAdminData()}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-full transition-colors border border-slate-200 dark:border-slate-700"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -874,6 +1153,18 @@ export const AdminDashboard: React.FC = () => {
             </p>
           </div>
 
+          {dualAuthNotice && (
+            <div
+              className={`p-3 rounded-2xl text-xs font-medium border ${
+                dualAuthNotice.type === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-red-50 dark:bg-red-950/40 border-red-200 text-red-700 dark:text-red-300'
+              }`}
+            >
+              {dualAuthNotice.text}
+            </div>
+          )}
+
           <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl overflow-hidden shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] divide-y divide-slate-100 dark:divide-slate-800">
             {dualAuthRequests.map((req: any) => (
               <div key={req.id} className="p-6 space-y-4">
@@ -906,7 +1197,7 @@ export const AdminDashboard: React.FC = () => {
                         <span>Authorize</span>
                       </button>
                       <button
-                        onClick={() => handleRejectDualAuth(req.id)}
+                        onClick={() => setRejectingRequestId(rejectingRequestId === req.id ? null : req.id)}
                         className="px-4 py-2 text-xs font-bold bg-red-50 hover:bg-red-100 text-red-600 dark:bg-red-950/40 dark:text-red-300 rounded-full transition-colors flex items-center gap-1.5"
                       >
                         <XCircle className="w-4 h-4" />
@@ -915,6 +1206,32 @@ export const AdminDashboard: React.FC = () => {
                     </div>
                   )}
                 </div>
+
+                {rejectingRequestId === req.id && (
+                  <div className="p-3 bg-red-50/60 dark:bg-red-950/20 border border-red-200 dark:border-red-900/40 rounded-2xl flex flex-col sm:flex-row gap-2 items-center">
+                    <input
+                      type="text"
+                      value={rejectReasonInput}
+                      onChange={(e) => setRejectReasonInput(e.target.value)}
+                      placeholder="Rejection reason..."
+                      className="flex-1 px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl outline-none"
+                    />
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => handleRejectDualAuth(req.id)}
+                        className="px-3.5 py-1.5 text-xs font-bold bg-red-600 text-white rounded-full"
+                      >
+                        Confirm Reject
+                      </button>
+                      <button
+                        onClick={() => setRejectingRequestId(null)}
+                        className="px-3 py-1.5 text-xs font-semibold text-slate-500"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <p className="text-xs text-slate-600 dark:text-slate-400">{req.description}</p>
 
@@ -1281,7 +1598,7 @@ export const AdminDashboard: React.FC = () => {
       )}
 
       {/* TAB: SYSTEM TELEMETRY & CONCURRENCY LOAD TESTING */}
-      {activeTab === 'monitoring' && <MonitoringDashboard />}
+      {activeTab === 'monitoring' && <MonitoringDashboard adminToken={adminToken} />}
 
       {/* TAB 2: PLATFORM FEATURE CONTROLS */}
       {activeTab === 'settings' && (

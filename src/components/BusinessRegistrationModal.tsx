@@ -5,14 +5,14 @@ import { Business, SmsMessage } from '../types/index.ts';
 interface Props {
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: (business: Business) => void;
+  onSuccess: (business: Business, sessionToken?: string) => void;
 }
 
 export const BusinessRegistrationModal: React.FC<Props> = ({ isOpen, onClose, onSuccess }) => {
   const [step, setStep] = useState<1 | 2>(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [registeredResult, setRegisteredResult] = useState<{ business: Business; sms: SmsMessage } | null>(null);
+  const [registeredResult, setRegisteredResult] = useState<{ business: Business; sms: SmsMessage; token?: string } | null>(null);
   const [copiedId, setCopiedId] = useState(false);
 
   const [formData, setFormData] = useState({
@@ -43,11 +43,19 @@ export const BusinessRegistrationModal: React.FC<Props> = ({ isOpen, onClose, on
 
   const handleDone = () => {
     if (registeredResult) {
-      onSuccess(registeredResult.business);
+      onSuccess(registeredResult.business, registeredResult.token);
       setRegisteredResult(null);
       setStep(1);
       onClose();
     }
+  };
+
+  const isStrongPassword = (pw: string): string | null => {
+    if (!pw || pw.length < 8) return 'Password must be at least 8 characters long.';
+    if (!/[A-Z]/.test(pw) || !/[a-z]/.test(pw) || !/\d/.test(pw)) {
+      return 'Password must include uppercase, lowercase, and at least one number.';
+    }
+    return null;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -57,8 +65,9 @@ export const BusinessRegistrationModal: React.FC<Props> = ({ isOpen, onClose, on
       return;
     }
 
-    if (!formData.password || formData.password.length < 6) {
-      setError('Password must be at least 6 characters long.');
+    const pwError = isStrongPassword(formData.password);
+    if (pwError) {
+      setError(pwError);
       return;
     }
 
@@ -82,24 +91,18 @@ export const BusinessRegistrationModal: React.FC<Props> = ({ isOpen, onClose, on
         throw new Error(data.error || 'Failed to register business');
       }
 
-      // Establish persistent session and mark that a business is registered on this device
+      // Store only non-sensitive merchant identifier hint for UX convenience (never auth tokens or credentials)
       localStorage.setItem('easytranz_has_business_registered', 'true');
       localStorage.setItem('easytranz_registered_business', JSON.stringify({
         businessId: data.business.businessId,
-        email: data.business.email,
         companyName: data.business.companyName,
-        ownerName: data.business.ownerName,
       }));
-      localStorage.setItem('easytranz_business_session', JSON.stringify({
-        businessId: data.business.businessId,
-        email: data.business.email,
-        companyName: data.business.companyName,
-        ownerName: data.business.ownerName,
-      }));
+      localStorage.removeItem('easytranz_business_session');
 
       setRegisteredResult({
         business: data.business,
         sms: data.sms,
+        token: data.token,
       });
     } catch (err: any) {
       setError(err.message || 'An unexpected error occurred during registration.');
@@ -316,12 +319,12 @@ export const BusinessRegistrationModal: React.FC<Props> = ({ isOpen, onClose, on
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Create Portal Password * (min. 6 characters)
+                    Create Portal Password * (min. 8 chars, upper, lower, digit)
                   </label>
                   <input
                     type="password"
                     required
-                    minLength={6}
+                    minLength={8}
                     value={formData.password}
                     onChange={(e) => setFormData({ ...formData, password: e.target.value })}
                     placeholder="••••••••••••"
@@ -335,7 +338,7 @@ export const BusinessRegistrationModal: React.FC<Props> = ({ isOpen, onClose, on
                   <input
                     type="password"
                     required
-                    minLength={6}
+                    minLength={8}
                     value={formData.confirmPassword}
                     onChange={(e) => setFormData({ ...formData, confirmPassword: e.target.value })}
                     placeholder="••••••••••••"
@@ -502,8 +505,9 @@ export const BusinessRegistrationModal: React.FC<Props> = ({ isOpen, onClose, on
                     setError('Please fill in company name, owner name, email, and password.');
                     return;
                   }
-                  if (formData.password.length < 6) {
-                    setError('Password must be at least 6 characters long.');
+                  const pwErr = isStrongPassword(formData.password);
+                  if (pwErr) {
+                    setError(pwErr);
                     return;
                   }
                   if (formData.password !== formData.confirmPassword) {

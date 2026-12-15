@@ -67,6 +67,7 @@ export interface Transaction {
   metadata?: Record<string, any>;
   errorMessage?: string;
   idempotencyKey?: string;
+  idempotencyHash?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -80,6 +81,7 @@ export interface DeveloperAccount {
   appName: string;
   websiteUrl?: string;
   integrationType: string;
+  linkedBusinessId?: string;
   passwordHash?: string;
   createdAt: string;
 }
@@ -202,4 +204,19 @@ export interface CheckoutSessionInit {
     name?: string;
   };
   callbackUrl?: string;
+}
+
+export interface AuthSession {
+  sessionId: string;
+  userId: string;
+  userType: 'merchant' | 'developer' | 'admin';
+  email: string;
+  ipAddress: string;
+  userAgent: string;
+  deviceName: string;
+  mfaVerified: boolean;
+  createdAt: string;
+  lastActivityAt: string;
+  expiresAt: string;
+  revoked: boolean;
 }

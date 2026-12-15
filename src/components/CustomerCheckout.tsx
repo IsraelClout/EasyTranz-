@@ -175,8 +175,14 @@ export const CustomerCheckout: React.FC<Props> = ({
       setActiveTransaction(data.transaction);
 
       if (currentEnv === 'live') {
-        if (data.authorization_url) {
+        if (
+          typeof data.authorization_url === 'string' &&
+          (data.authorization_url.startsWith('https://') ||
+            (data.authorization_url.startsWith('/') && !data.authorization_url.startsWith('//')))
+        ) {
           setAuthorizationUrl(data.authorization_url);
+        } else if (data.authorization_url) {
+          setErrorMsg('Blocked unsafe redirect URL returned by provider.');
         }
       } else {
         // Test mode opens interactive USSD prompt modal

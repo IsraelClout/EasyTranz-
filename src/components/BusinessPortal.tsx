@@ -39,6 +39,8 @@ import { SkeletonStatCard, SkeletonTable } from './common/SkeletonLoader.tsx';
 
 interface Props {
   currentBusinessId: string;
+  authToken?: string | null;
+  onAuthChange?: (business: Business | null, token: string | null) => void;
   onSelectBusiness: (businessId: string) => void;
   onOpenCheckout: (businessId: string) => void;
   onOpenRegisterBusiness?: () => void;
@@ -47,16 +49,17 @@ interface Props {
 
 export const BusinessPortal: React.FC<Props> = ({
   currentBusinessId,
+  authToken,
+  onAuthChange,
   onSelectBusiness,
   onOpenCheckout,
   onOpenRegisterBusiness,
   onNavigateHome,
 }) => {
   const [business, setBusiness] = useState<Business | null>(null);
-  const [allBusinesses, setAllBusinesses] = useState<Business[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [settlements, setSettlements] = useState<Settlement[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
   // Tabs: overview, qr, transactions, settlements, security, profile
   const [activeTab, setActiveTab] = useState<'overview' | 'qr' | 'transactions' | 'settlements' | 'security' | 'profile'>('overview');
@@ -71,6 +74,7 @@ export const BusinessPortal: React.FC<Props> = ({
   const [settlementAmount, setSettlementAmount] = useState('');
   const [settlementType, setSettlementType] = useState<'momo' | 'bank'>('momo');
   const [settlementAccount, setSettlementAccount] = useState('');
+  const [settlementError, setSettlementError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [isRotatingQr, setIsRotatingQr] = useState(false);
@@ -87,26 +91,24 @@ export const BusinessPortal: React.FC<Props> = ({
   // Refund Modal
   const [showRefundModal, setShowRefundModal] = useState(false);
   const [refundReason, setRefundReason] = useState('');
+  const [refundError, setRefundError] = useState<string | null>(null);
   const [isRefunding, setIsRefunding] = useState(false);
 
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Business Authentication State
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => {
-    return !!localStorage.getItem('easytranz_business_session');
-  });
+  // In-memory Merchant Bearer Token Authentication (never stored in localStorage)
+  const [token, setToken] = useState<string | null>(authToken || null);
+  const isLoggedIn = Boolean(token);
 
-  const [registeredBusinessInfo, setRegisteredBusinessInfo] = useState<{
+  const [registeredBusinessInfo] = useState<{
     companyName?: string;
     businessId?: string;
-    email?: string;
-    ownerName?: string;
   } | null>(() => {
     const reg = localStorage.getItem('easytranz_registered_business');
     if (reg) {
       try {
         return JSON.parse(reg);
-      } catch (e) {}
+      } catch {}
     }
     return null;
   });
@@ -116,8 +118,8 @@ export const BusinessPortal: React.FC<Props> = ({
     if (reg) {
       try {
         const parsed = JSON.parse(reg);
-        return parsed.email || parsed.businessId || '';
-      } catch (e) {}
+        return parsed.businessId || '';
+      } catch {}
     }
     return '';
   });
@@ -125,19 +127,27 @@ export const BusinessPortal: React.FC<Props> = ({
   const [loginPassword, setLoginPassword] = useState<string>('');
   const [loginLoading, setLoginLoading] = useState<boolean>(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [mfaPendingToken, setMfaPendingToken] = useState<string | null>(null);
+  const [mfaLoginCode, setMfaLoginCode] = useState<string>('');
 
-  // Check session on mount or if currentBusinessId changes
+  // Purge legacy localStorage session if present & sync external authToken prop (e.g. after modal registration)
   useEffect(() => {
-    const sessionStr = localStorage.getItem('easytranz_business_session');
-    if (sessionStr) {
-      try {
-        const session = JSON.parse(sessionStr);
-        if (session && session.businessId) {
-          setIsLoggedIn(true);
-        }
-      } catch (e) {}
-    }
+    try {
+      localStorage.removeItem('easytranz_business_session');
+    } catch {}
   }, []);
+
+  useEffect(() => {
+    if (authToken && authToken !== token) {
+      setToken(authToken);
+    }
+  }, [authToken]);
+
+  useEffect(() => {
+    if (token && currentBusinessId) {
+      loadBusinessData(currentBusinessId, token);
+    }
+  }, [token, currentBusinessId]);
 
   const handleBusinessLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -158,25 +168,25 @@ export const BusinessPortal: React.FC<Props> = ({
 
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Login failed. Please check your credentials.');
+        throw new Error(data.error || data.message || 'Login failed. Please check your credentials.');
       }
 
-      // Establish persistent session and mark that this device is registered
-      const sessionObj = {
-        businessId: data.business.businessId,
-        email: data.business.email,
-        companyName: data.business.companyName,
-        ownerName: data.business.ownerName,
-      };
+      if (data.mfaRequired && data.mfaPendingToken) {
+        setMfaPendingToken(data.mfaPendingToken);
+        setMfaLoginCode('');
+        return;
+      }
 
-      localStorage.setItem('easytranz_business_session', JSON.stringify(sessionObj));
-      localStorage.setItem('easytranz_has_business_registered', 'true');
-      localStorage.setItem('easytranz_registered_business', JSON.stringify(sessionObj));
+      if (!data.token || !data.business) {
+        throw new Error('Authentication server did not issue a valid session token.');
+      }
 
-      setIsLoggedIn(true);
+      setToken(data.token);
       setBusiness(data.business);
+      setLoginPassword('');
       onSelectBusiness(data.business.businessId);
-      loadBusinessData(data.business.businessId);
+      onAuthChange?.(data.business, data.token);
+      loadBusinessData(data.business.businessId, data.token);
     } catch (err: any) {
       setLoginError(err.message || 'Authentication failed');
     } finally {
@@ -184,45 +194,83 @@ export const BusinessPortal: React.FC<Props> = ({
     }
   };
 
+  const handleMfaLoginVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mfaPendingToken || !mfaLoginCode) return;
+
+    setLoginLoading(true);
+    setLoginError(null);
+
+    try {
+      const res = await fetch('/api/auth/mfa/verify-challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mfaPendingToken, code: mfaLoginCode }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Invalid authenticator code.');
+      }
+
+      setMfaPendingToken(null);
+      setMfaLoginCode('');
+      setLoginPassword('');
+      setToken(data.token);
+      setBusiness(data.business || null);
+      if (data.business) {
+        onSelectBusiness(data.business.businessId);
+        onAuthChange?.(data.business, data.token);
+        loadBusinessData(data.business.businessId, data.token);
+      }
+    } catch (err: any) {
+      setLoginError(err.message || 'MFA verification failed.');
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
   const handleSignOut = () => {
-    localStorage.removeItem('easytranz_business_session');
-    setIsLoggedIn(false);
+    const activeTok = token;
+    setToken(null);
+    setBusiness(null);
+    setTransactions([]);
+    setSettlements([]);
+    setMfaPendingToken(null);
+    setMfaLoginCode('');
     setLoginPassword('');
     setLoginError(null);
-  };
-
-  useEffect(() => {
-    loadAllBusinesses();
-  }, []);
-
-  useEffect(() => {
-    if (currentBusinessId) {
-      loadBusinessData(currentBusinessId);
-    }
-  }, [currentBusinessId]);
-
-  const loadAllBusinesses = async () => {
-    try {
-      const res = await fetch('/api/businesses');
-      const data = await res.json();
-      setAllBusinesses(data);
-    } catch (e) {
-      console.error(e);
+    onAuthChange?.(null, null);
+    if (activeTok) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${activeTok}` },
+      }).catch(() => {});
     }
   };
 
-  const loadBusinessData = async (bId: string) => {
+  const loadBusinessData = async (bId: string, activeTok: string) => {
     setLoading(true);
     try {
+      const headers = { Authorization: `Bearer ${activeTok}` };
       const [bRes, txRes, setRes] = await Promise.all([
-        fetch(`/api/business/${bId}`),
-        fetch(`/api/business/${bId}/transactions`),
-        fetch(`/api/business/${bId}/settlements`),
+        fetch(`/api/business/${encodeURIComponent(bId)}`, { headers }),
+        fetch(`/api/business/${encodeURIComponent(bId)}/transactions`, { headers }),
+        fetch(`/api/business/${encodeURIComponent(bId)}/settlements`, { headers }),
       ]);
 
+      if (bRes.status === 401) {
+        handleSignOut();
+        return;
+      }
+
+      if (!bRes.ok) {
+        return;
+      }
+
       const bData = await bRes.json();
-      const txData = await txRes.json();
-      const setData = await setRes.json();
+      const txData = txRes.ok ? await txRes.json() : [];
+      const setData = setRes.ok ? await setRes.json() : [];
 
       setBusiness(bData);
       setTransactions(Array.isArray(txData) ? txData : []);
@@ -239,7 +287,7 @@ export const BusinessPortal: React.FC<Props> = ({
         },
       });
       setQrDataUrl(url);
-      loadSecurityData(bData.businessId);
+      loadSecurityData(bData.businessId, activeTok);
     } catch (e) {
       console.error('Failed to load merchant data', e);
     } finally {
@@ -256,10 +304,13 @@ export const BusinessPortal: React.FC<Props> = ({
   };
 
   const handleRotateQr = async () => {
-    if (!business) return;
+    if (!business || !token) return;
     setIsRotatingQr(true);
     try {
-      const res = await fetch(`/api/business/${business.businessId}/rotate-qr`, { method: 'POST' });
+      const res = await fetch(`/api/business/${encodeURIComponent(business.businessId)}/rotate-qr`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
       const data = await res.json();
       if (data.status === 'success') {
         setBusiness(data.business);
@@ -284,13 +335,17 @@ export const BusinessPortal: React.FC<Props> = ({
 
   const handleRequestSettlement = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !settlementAmount) return;
+    if (!business || !settlementAmount || !token) return;
+    setSettlementError(null);
 
     try {
       const pesewas = Math.round(parseFloat(settlementAmount) * 100);
-      const res = await fetch(`/api/business/${business.businessId}/settlement`, {
+      const res = await fetch(`/api/business/${encodeURIComponent(business.businessId)}/settlement`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({
           amount: pesewas,
           destinationAccount: settlementAccount || business.momoNumber,
@@ -302,24 +357,28 @@ export const BusinessPortal: React.FC<Props> = ({
       if (res.ok) {
         setShowSettlementModal(false);
         setSettlementAmount('');
-        loadBusinessData(business.businessId);
+        loadBusinessData(business.businessId, token);
       } else {
-        alert(data.error || 'Settlement request failed');
+        setSettlementError(data.error || 'Settlement request failed');
       }
     } catch (e: any) {
-      alert(e.message);
+      setSettlementError(e.message || 'Settlement request failed');
     }
   };
 
   const handleRequestRefund = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !selectedTx || !refundReason) return;
+    if (!business || !selectedTx || !refundReason || !token) return;
     setIsRefunding(true);
+    setRefundError(null);
 
     try {
-      const res = await fetch(`/api/business/${business.businessId}/refund`, {
+      const res = await fetch(`/api/business/${encodeURIComponent(business.businessId)}/refund`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({
           transactionReference: selectedTx.reference,
           reason: refundReason,
@@ -329,13 +388,13 @@ export const BusinessPortal: React.FC<Props> = ({
       if (res.ok) {
         setShowRefundModal(false);
         setRefundReason('');
-        loadBusinessData(business.businessId);
+        loadBusinessData(business.businessId, token);
       } else {
         const d = await res.json();
-        alert(d.error || 'Refund request failed');
+        setRefundError(d.error || 'Refund request failed');
       }
     } catch (e: any) {
-      alert(e.message);
+      setRefundError(e.message || 'Refund request failed');
     } finally {
       setIsRefunding(false);
     }
@@ -359,15 +418,22 @@ export const BusinessPortal: React.FC<Props> = ({
     a.click();
   };
 
-  const loadSecurityData = async (bId: string) => {
+  const loadSecurityData = async (bId: string, activeTok?: string) => {
+    const authTok = activeTok || token;
+    if (!authTok) return;
     try {
       const [mfaRes, sessRes] = await Promise.all([
         fetch('/api/auth/mfa/status', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authTok}`,
+          },
           body: JSON.stringify({ userId: bId, userType: 'merchant' }),
         }),
-        fetch(`/api/auth/sessions/${bId}`),
+        fetch(`/api/auth/sessions/${encodeURIComponent(bId)}`, {
+          headers: { Authorization: `Bearer ${authTok}` },
+        }),
       ]);
 
       if (mfaRes.ok) {
@@ -384,13 +450,16 @@ export const BusinessPortal: React.FC<Props> = ({
   };
 
   const handleStartMfaEnroll = async () => {
-    if (!business) return;
+    if (!business || !token) return;
     setIsEnrollingMfa(true);
     setMfaMsg(null);
     try {
       const res = await fetch('/api/auth/mfa/enroll', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({ userId: business.businessId, email: business.email, userType: 'merchant' }),
       });
       const data = await res.json();
@@ -410,11 +479,14 @@ export const BusinessPortal: React.FC<Props> = ({
 
   const handleConfirmMfa = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!business || !totpVerifyCode) return;
+    if (!business || !totpVerifyCode || !token) return;
     try {
       const res = await fetch('/api/auth/mfa/confirm', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({ userId: business.businessId, code: totpVerifyCode }),
       });
       const data = await res.json();
@@ -422,7 +494,7 @@ export const BusinessPortal: React.FC<Props> = ({
         setMfaMsg({ type: 'success', text: 'Two-factor authentication successfully enabled!' });
         setMfaEnrollData(null);
         setTotpVerifyCode('');
-        loadSecurityData(business.businessId);
+        loadSecurityData(business.businessId, token);
       } else {
         setMfaMsg({ type: 'error', text: data.error || 'Invalid 6-digit verification code.' });
       }
@@ -432,27 +504,34 @@ export const BusinessPortal: React.FC<Props> = ({
   };
 
   const handleRevokeSession = async (sessionId: string) => {
+    if (!token) return;
     try {
       await fetch('/api/auth/sessions/revoke', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({ sessionId }),
       });
-      if (business) loadSecurityData(business.businessId);
+      if (business) loadSecurityData(business.businessId, token);
     } catch (e) {
       console.error(e);
     }
   };
 
   const handleRevokeAllSessions = async () => {
-    if (!business) return;
+    if (!business || !token) return;
     try {
       await fetch('/api/auth/sessions/revoke-all', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({ userId: business.businessId }),
       });
-      loadSecurityData(business.businessId);
+      loadSecurityData(business.businessId, token);
     } catch (e) {
       console.error(e);
     }
@@ -509,76 +588,109 @@ export const BusinessPortal: React.FC<Props> = ({
             </div>
           )}
 
-          <form onSubmit={handleBusinessLogin} className="p-6 space-y-4">
-            {loginError && (
-              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
-                {loginError}
-              </div>
-            )}
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Official Business Email or Business ID *
-              </label>
-              <input
-                type="text"
-                required
-                value={loginIdentifier}
-                onChange={(e) => setLoginIdentifier(e.target.value)}
-                placeholder="e.g. asante@accrafresh.gh or ETZ-GH-8F29K7X4"
-                className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none text-slate-900 dark:text-white font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Portal Password *
-              </label>
-              <input
-                type="password"
-                required
-                value={loginPassword}
-                onChange={(e) => setLoginPassword(e.target.value)}
-                placeholder="••••••••••••"
-                className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none text-slate-900 dark:text-white font-mono"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={loginLoading}
-              className="w-full py-3 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
-            >
-              {loginLoading ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Verifying Credentials...</span>
-                </>
-              ) : (
-                <>
-                  <Lock className="w-3.5 h-3.5" />
-                  <span>Sign In to Business Portal</span>
-                </>
+          {mfaPendingToken ? (
+            <form onSubmit={handleMfaLoginVerify} className="p-6 space-y-4">
+              {loginError && (
+                <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
+                  {loginError}
+                </div>
               )}
-            </button>
 
-            {/* Quick Demo Credentials Helper */}
-            <div className="pt-2 text-center space-y-2.5">
+              <div className="p-3.5 bg-purple-50/70 dark:bg-purple-950/30 border border-purple-100 dark:border-purple-900/40 rounded-2xl text-xs text-purple-800 dark:text-purple-300">
+                Two-factor authentication is enabled on this merchant account. Enter your 6-digit authenticator or single-use recovery code.
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Authenticator Verification Code *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={mfaLoginCode}
+                  onChange={(e) => setMfaLoginCode(e.target.value)}
+                  placeholder="000000"
+                  className="w-full px-4 py-2.5 text-sm text-center tracking-widest bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none text-slate-900 dark:text-white font-mono"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loginLoading}
+                className="w-full py-3 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {loginLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+                <span>Verify &amp; Enter Portal</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => {
-                  setLoginIdentifier('asante@accrafresh.gh');
-                  setLoginPassword('Merchant@EasyTranz2026!');
+                  setMfaPendingToken(null);
+                  setMfaLoginCode('');
                   setLoginError(null);
                 }}
-                className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
+                className="w-full py-2 text-xs font-semibold text-slate-500 hover:text-slate-800"
               >
-                <Sparkles className="w-3 h-3" />
-                <span>Fill Flagship Demo Merchant (Accra Fresh Mart)</span>
+                Back to Password Sign In
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleBusinessLogin} className="p-6 space-y-4">
+              {loginError && (
+                <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
+                  {loginError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Official Business Email or Business ID *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={loginIdentifier}
+                  onChange={(e) => setLoginIdentifier(e.target.value)}
+                  placeholder="e.g. merchant@company.gh or ETZ-GH-8F29K7X4"
+                  className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none text-slate-900 dark:text-white font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Portal Password *
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none text-slate-900 dark:text-white font-mono"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loginLoading}
+                className="w-full py-3 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {loginLoading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Verifying Credentials...</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Sign In to Business Portal</span>
+                  </>
+                )}
               </button>
 
               {onOpenRegisterBusiness && (
-                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500">
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-center text-xs text-slate-500">
                   New to EasyTranz?{' '}
                   <button
                     type="button"
@@ -589,8 +701,8 @@ export const BusinessPortal: React.FC<Props> = ({
                   </button>
                 </div>
               )}
-            </div>
-          </form>
+            </form>
+          )}
         </div>
       </div>
     );
@@ -647,18 +759,15 @@ export const BusinessPortal: React.FC<Props> = ({
             <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-emerald-500 border border-white dark:border-slate-800" />
           </div>
 
-          {/* Multi-Merchant Dropdown */}
-          <select
-            value={business?.businessId}
-            onChange={(e) => onSelectBusiness(e.target.value)}
-            className="text-xs font-semibold py-2 px-3.5 bg-slate-50 dark:bg-slate-800 border border-slate-200/60 dark:border-slate-700/60 rounded-full focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800 dark:text-slate-200"
+          <button
+            type="button"
+            onClick={handleCopyBusinessId}
+            className="text-xs font-mono font-semibold py-2 px-3.5 bg-slate-50 dark:bg-slate-800 border border-slate-200/60 dark:border-slate-700/60 rounded-full text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5"
+            title="Copy verified Business ID"
           >
-            {allBusinesses.map((b) => (
-              <option key={b.businessId} value={b.businessId}>
-                {b.companyName}
-              </option>
-            ))}
-          </select>
+            <span>{business?.businessId}</span>
+            {copiedId ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 text-slate-400" />}
+          </button>
 
           <button
             onClick={() => onOpenCheckout(business?.businessId || '')}
@@ -1285,7 +1394,7 @@ export const BusinessPortal: React.FC<Props> = ({
                           required
                           value={totpVerifyCode}
                           onChange={(e) => setTotpVerifyCode(e.target.value)}
-                          placeholder="123456"
+                          placeholder="000000"
                           className="px-4 py-2 text-sm font-mono text-center tracking-widest bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-full focus:ring-2 focus:ring-purple-600 outline-none w-36"
                         />
                         <button
@@ -1484,6 +1593,11 @@ export const BusinessPortal: React.FC<Props> = ({
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
           <form onSubmit={handleRequestSettlement} className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
             <h3 className="text-base font-bold text-slate-900 dark:text-white">Withdraw Settlement Payout</h3>
+            {settlementError && (
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-700 dark:text-red-400">
+                {settlementError}
+              </div>
+            )}
             <div>
               <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
                 Amount to Withdraw (Max: GH₵{((business?.availableBalance || 0) / 100).toFixed(2)})
@@ -1547,6 +1661,11 @@ export const BusinessPortal: React.FC<Props> = ({
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
           <form onSubmit={handleRequestRefund} className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
             <h3 className="text-base font-bold text-slate-900 dark:text-white">Request Refund</h3>
+            {refundError && (
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-700 dark:text-red-400">
+                {refundError}
+              </div>
+            )}
             <p className="text-xs text-slate-500">
               Refunding transaction <code className="font-mono text-blue-600">{selectedTx.reference}</code> for GH₵{(selectedTx.amount / 100).toFixed(2)}.
             </p>

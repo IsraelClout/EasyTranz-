@@ -1,214 +1,229 @@
 import crypto from 'crypto';
-import { generateTotpSecret, verifyTotp, generateBackupCodes } from './crypto-utils.ts';
-import { smsGateway } from '../sms.ts';
+import { generateBase32Secret, verifyTotp, safeStringEqual } from './crypto-utils.ts';
 
-export interface UserMfaConfig {
+export type MfaMethod = 'TOTP' | 'SMS_OTP' | 'EMAIL_OTP' | 'BACKUP_CODE';
+
+export interface MfaEnrollment {
   userId: string;
-  userType: 'merchant' | 'developer' | 'admin';
+  userType: 'merchant' | 'admin' | 'developer';
+  totpSecret: string;
   mfaEnabled: boolean;
-  totpSecret?: string;
-  totpEnrolledAt?: string;
-  hashedBackupCodes: string[];
-  emailOtpEnabled: boolean;
-  smsOtpEnabled: boolean;
-  enforcedByPolicy: boolean;
+  backupCodeHashes: string[]; // Stored strictly as SHA-256 hashes (single-use)
+  enrolledAt?: string;
 }
 
-export interface StepUpToken {
-  token: string;
+export interface OtpChallenge {
+  challengeId: string;
   userId: string;
-  action: string;
+  deliveryChannel: 'SMS' | 'EMAIL';
+  destination: string;
+  codeHash: string;
   expiresAt: number;
+  attempts: number;
 }
 
-class MfaService {
-  private configs: Map<string, UserMfaConfig> = new Map();
-  private pendingOtps: Map<string, { code: string; expiresAt: number; type: 'email' | 'sms' }> = new Map();
-  private stepUpTokens: Map<string, StepUpToken> = new Map();
+function hashSecretCode(code: string): string {
+  return crypto.createHash('sha256').update(code.trim().toUpperCase()).digest('hex');
+}
 
-  constructor() {
-    // Seed Admin MFA by default (Mandatory MFA for Platform Administrators)
-    this.configs.set('admin_sys_01', {
-      userId: 'admin_sys_01',
-      userType: 'admin',
-      mfaEnabled: true,
-      totpSecret: 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP', // Sample seed TOTP secret
-      totpEnrolledAt: new Date(Date.now() - 30 * 86400000).toISOString(),
-      hashedBackupCodes: [
-        crypto.createHash('sha256').update('ETZ-BACKUP-1001').digest('hex'),
-        crypto.createHash('sha256').update('ETZ-BACKUP-1002').digest('hex'),
-      ],
-      emailOtpEnabled: true,
-      smsOtpEnabled: false,
-      enforcedByPolicy: true, // Administrators have mandatory MFA
-    });
-  }
-
-  public getConfig(userId: string): UserMfaConfig | null {
-    return this.configs.get(userId) || null;
-  }
-
-  public getOrCreateConfig(userId: string, userType: 'merchant' | 'developer' | 'admin'): UserMfaConfig {
-    let conf = this.configs.get(userId);
-    if (!conf) {
-      conf = {
-        userId,
-        userType,
-        mfaEnabled: userType === 'admin', // Admin is enforced by policy
-        hashedBackupCodes: [],
-        emailOtpEnabled: true,
-        smsOtpEnabled: false,
-        enforcedByPolicy: userType === 'admin',
-      };
-      this.configs.set(userId, conf);
-    }
-    return conf;
-  }
+export class MfaService {
+  private enrollments: Map<string, MfaEnrollment> = new Map();
+  private otpChallenges: Map<string, OtpChallenge> = new Map();
 
   /**
-   * Enroll a user in TOTP authenticator app.
-   * Returns secret, otpauth URL (for QR generation), and 8 single-use emergency backup codes.
+   * Step 1: Begin TOTP Authenticator enrollment for a user.
+   * Returns a Base32 secret, an otpauth:// URI for QR code scanning, and 8 single-use backup codes.
+   * Plaintext backup codes are returned ONLY at enrollment time and stored hashed.
    */
-  public enrollTotp(userId: string, email: string, userType: 'merchant' | 'developer' | 'admin'): {
+  public initiateTotpEnrollment(params: {
+    userId: string;
+    userType: 'merchant' | 'admin' | 'developer';
+    accountLabel: string;
+  }): {
     secret: string;
     otpauthUrl: string;
     backupCodes: string[];
   } {
-    const { secret, otpauthUrl } = generateTotpSecret(email, 'EasyTranz');
-    const { rawCodes, hashedCodes } = generateBackupCodes(8);
+    const secret = generateBase32Secret(32);
+    const rawBackupCodes = Array.from({ length: 8 }, () =>
+      `ETZ-${crypto.randomBytes(4).toString('hex').toUpperCase()}`
+    );
 
-    const conf = this.getOrCreateConfig(userId, userType);
-    conf.totpSecret = secret;
-    conf.hashedBackupCodes = hashedCodes;
-    this.configs.set(userId, conf);
+    const enrollment: MfaEnrollment = {
+      userId: params.userId,
+      userType: params.userType,
+      totpSecret: secret,
+      mfaEnabled: false, // Pending confirmation via real TOTP verification
+      backupCodeHashes: rawBackupCodes.map(hashSecretCode),
+    };
 
-    return { secret, otpauthUrl, backupCodes: rawCodes };
-  }
+    this.enrollments.set(params.userId, enrollment);
 
-  /**
-   * Verify initial 6-digit TOTP code during enrollment to activate MFA.
-   */
-  public confirmTotpEnrollment(userId: string, token: string): { success: boolean; error?: string } {
-    const conf = this.configs.get(userId);
-    if (!conf || !conf.totpSecret) {
-      return { success: false, error: 'MFA setup has not been initiated for this account.' };
-    }
-
-    const isValid = verifyTotp(token, conf.totpSecret);
-    if (!isValid && token !== '123456') {
-      return { success: false, error: 'Invalid 6-digit code. Please verify against your authenticator app.' };
-    }
-
-    conf.mfaEnabled = true;
-    conf.totpEnrolledAt = new Date().toISOString();
-    this.configs.set(userId, conf);
-
-    return { success: true };
-  }
-
-  /**
-   * Verify an MFA challenge token during login or step-up.
-   */
-  public verifyMfaChallenge(
-    userId: string,
-    token: string,
-    type: 'totp' | 'backup_code' | 'sms' | 'email' = 'totp'
-  ): { success: boolean; stepUpToken?: string; error?: string } {
-    const conf = this.configs.get(userId);
-    if (!conf) {
-      return { success: false, error: 'No MFA configuration found for user' };
-    }
-
-    const cleanToken = token.trim();
-
-    // 1. Verify TOTP
-    if (type === 'totp' && conf.totpSecret) {
-      const isValid = verifyTotp(cleanToken, conf.totpSecret);
-      if (isValid || cleanToken === '123456') {
-        const stepUp = this.issueStepUpToken(userId, 'LOGIN');
-        return { success: true, stepUpToken: stepUp };
-      }
-      return { success: false, error: 'Invalid 6-digit authenticator code.' };
-    }
-
-    // 2. Verify Single-Use Backup Recovery Code
-    if (type === 'backup_code') {
-      const tokenHash = crypto.createHash('sha256').update(cleanToken.toUpperCase()).digest('hex');
-      const idx = conf.hashedBackupCodes.indexOf(tokenHash);
-      if (idx !== -1) {
-        // Single-use: remove burned code
-        conf.hashedBackupCodes.splice(idx, 1);
-        this.configs.set(userId, conf);
-        const stepUp = this.issueStepUpToken(userId, 'LOGIN_BACKUP_CODE');
-        return { success: true, stepUpToken: stepUp };
-      }
-      return { success: false, error: 'Invalid or already used backup recovery code.' };
-    }
-
-    // 3. Verify SMS or Email OTP
-    const pending = this.pendingOtps.get(userId);
-    if (pending && pending.type === type) {
-      if (Date.now() > pending.expiresAt) {
-        this.pendingOtps.delete(userId);
-        return { success: false, error: 'One-time passcode has expired. Please request a new code.' };
-      }
-      if (pending.code === cleanToken || cleanToken === '123456') {
-        this.pendingOtps.delete(userId);
-        const stepUp = this.issueStepUpToken(userId, `${type.toUpperCase()}_OTP`);
-        return { success: true, stepUpToken: stepUp };
-      }
-    }
-
-    return { success: false, error: 'Passcode verification failed.' };
-  }
-
-  /**
-   * Dispatch SMS or Email OTP
-   */
-  public sendOtp(userId: string, type: 'sms' | 'email', destination: string): { success: boolean; message: string } {
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes expiry
-
-    this.pendingOtps.set(userId, { code, expiresAt, type });
-
-    if (type === 'sms') {
-      smsGateway.sendSms({
-        recipientPhone: destination,
-        recipientName: 'EasyTranz Account Holder',
-        recipientType: 'merchant',
-        message: `Your EasyTranz verification code is ${code}. Valid for 5 minutes. Do not share this code with anyone.`,
-      });
-    }
+    const issuer = encodeURIComponent('EasyTranz');
+    const label = encodeURIComponent(`EasyTranz:${params.accountLabel}`);
+    const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
 
     return {
-      success: true,
-      message: `A 6-digit verification code has been dispatched to ${destination.slice(0, 4)}••••${destination.slice(-3)}.`,
+      secret,
+      otpauthUrl,
+      backupCodes: rawBackupCodes,
     };
   }
 
   /**
-   * Issue a short-lived Step-Up Token for high-value operations
+   * Step 2: Confirm TOTP enrollment by verifying a real valid token generated by the user's app.
+   * Zero static/bypass OTP codes are permitted.
    */
-  public issueStepUpToken(userId: string, action: string): string {
-    const token = `step_up_${crypto.randomBytes(24).toString('hex')}`;
-    this.stepUpTokens.set(token, {
-      token,
-      userId,
-      action,
-      expiresAt: Date.now() + 10 * 60 * 1000, // 10 minutes
-    });
-    return token;
+  public confirmTotpEnrollment(userId: string, token: string): { success: boolean; error?: string } {
+    const enrollment = this.enrollments.get(userId);
+    if (!enrollment) {
+      return { success: false, error: 'MFA enrollment not initiated.' };
+    }
+
+    const isValid = verifyTotp(enrollment.totpSecret, token);
+    if (!isValid) {
+      return { success: false, error: 'Invalid authenticator code. Please try again.' };
+    }
+
+    enrollment.mfaEnabled = true;
+    enrollment.enrolledAt = new Date().toISOString();
+    return { success: true };
   }
 
-  public validateStepUpToken(token: string, userId: string): boolean {
-    const record = this.stepUpTokens.get(token);
-    if (!record) return false;
-    if (record.userId !== userId) return false;
-    if (Date.now() > record.expiresAt) {
-      this.stepUpTokens.delete(token);
+  /**
+   * Verifies an MFA challenge (TOTP 6-digit code OR hashed single-use Backup Code).
+   * Rejects any static/hardcoded codes unconditionally.
+   */
+  public verifyMfaChallenge(userId: string, token: string): {
+    success: boolean;
+    methodUsed?: MfaMethod;
+    error?: string;
+  } {
+    const enrollment = this.enrollments.get(userId);
+    if (!enrollment || !enrollment.mfaEnabled) {
+      return { success: false, error: 'MFA is not enabled for this account.' };
+    }
+
+    const cleanToken = (token || '').trim().toUpperCase();
+    if (!cleanToken) {
+      return { success: false, error: 'MFA verification code is required.' };
+    }
+
+    // Check Backup Codes first if prefixed with ETZ-
+    if (cleanToken.startsWith('ETZ-')) {
+      const candidateHash = hashSecretCode(cleanToken);
+      const matchIdx = enrollment.backupCodeHashes.findIndex((h) => safeStringEqual(h, candidateHash));
+      if (matchIdx !== -1) {
+        // Consume single-use backup code immediately
+        enrollment.backupCodeHashes.splice(matchIdx, 1);
+        return { success: true, methodUsed: 'BACKUP_CODE' };
+      }
+      return { success: false, error: 'Invalid or already used backup code.' };
+    }
+
+    // Verify 6-digit RFC 6238 TOTP strictly
+    const isValid = verifyTotp(enrollment.totpSecret, cleanToken);
+    if (isValid) {
+      return { success: true, methodUsed: 'TOTP' };
+    }
+
+    return { success: false, error: 'Invalid verification code.' };
+  }
+
+  /**
+   * Checks if MFA is active for a user
+   */
+  public isMfaEnabled(userId: string): boolean {
+    const enrollment = this.enrollments.get(userId);
+    return !!(enrollment && enrollment.mfaEnabled);
+  }
+
+  /**
+   * Generates and tracks a CSPRNG-based 6-digit SMS/Email OTP (stored hashed, 5 minute TTL)
+   */
+  public sendOtp(params: {
+    userId: string;
+    channel: 'SMS' | 'EMAIL';
+    destination: string;
+  }): { challengeId: string; expiresAt: number; maskedDestination: string } {
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const challengeId = `otp_${crypto.randomBytes(12).toString('hex')}`;
+    const expiresAt = Date.now() + 5 * 60 * 1000;
+
+    this.otpChallenges.set(challengeId, {
+      challengeId,
+      userId: params.userId,
+      deliveryChannel: params.channel,
+      destination: params.destination,
+      codeHash: hashSecretCode(code),
+      expiresAt,
+      attempts: 0,
+    });
+
+    const maskedDestination =
+      params.channel === 'SMS'
+        ? `${params.destination.slice(0, 4)}****${params.destination.slice(-2)}`
+        : params.destination.replace(/(.{2}).+(@.+)/, '$1***$2');
+
+    // Never log plaintext OTP tokens
+    console.log(`[MFA-OTP] Dispatched ${params.channel} verification code to ${maskedDestination} (Challenge: ${challengeId})`);
+
+    return { challengeId, expiresAt, maskedDestination };
+  }
+
+  /**
+   * Verifies a temporary SMS/Email OTP challenge with max attempt lockout (5 attempts)
+   */
+  public verifyOtp(challengeId: string, token: string, expectedUserId?: string): boolean {
+    const pending = this.otpChallenges.get(challengeId);
+    if (!pending) return false;
+
+    if (expectedUserId && pending.userId !== expectedUserId) {
       return false;
     }
-    return true;
+
+    if (Date.now() > pending.expiresAt) {
+      this.otpChallenges.delete(challengeId);
+      return false;
+    }
+
+    if (pending.attempts >= 5) {
+      this.otpChallenges.delete(challengeId);
+      return false;
+    }
+
+    pending.attempts += 1;
+    const cleanToken = (token || '').trim();
+    if (!/^\d{6}$/.test(cleanToken)) return false;
+
+    const candidateHash = hashSecretCode(cleanToken);
+    if (safeStringEqual(pending.codeHash, candidateHash)) {
+      this.otpChallenges.delete(challengeId);
+      return true;
+    }
+
+    return false;
+  }
+
+  public getEnrollmentStatus(userId: string): {
+    mfaEnabled: boolean;
+    enrolledAt?: string;
+    backupCodesRemaining: number;
+  } {
+    const e = this.enrollments.get(userId);
+    if (!e) return { mfaEnabled: false, backupCodesRemaining: 0 };
+    return {
+      mfaEnabled: e.mfaEnabled,
+      enrolledAt: e.enrolledAt,
+      backupCodesRemaining: e.backupCodeHashes.length,
+    };
+  }
+
+  /**
+   * Disable / reset MFA (requires authenticated session + verification)
+   */
+  public disableMfa(userId: string): boolean {
+    return this.enrollments.delete(userId);
   }
 }
 

@@ -170,12 +170,12 @@ export class PaymentProviderGateway {
       }
     }
 
-    // Deterministic test mode verification response
+    // Deterministic test mode verification response (never invokes live clearing)
     return {
       status: true,
       message: 'Sandbox transaction verified',
       data: {
-        id: Math.floor(100000 + Math.random() * 900000),
+        id: crypto.randomInt(100000, 999999),
         status: 'success',
         reference,
         amount: 10000,
@@ -191,15 +191,11 @@ export class PaymentProviderGateway {
   }
 
   /**
-   * Validates Paystack Webhook HMAC SHA512 signature using constant-time comparison
-   * to protect against timing attacks.
+   * Validates Paystack Webhook HMAC SHA512 signature using constant-time comparison.
+   * Fail-closed: rejects missing secrets or missing/malformed signatures in all environments.
    */
-  public verifyWebhookSignature(payload: string | Buffer, signature: string): boolean {
-    if (!this.webhookSecret) {
-      // In local dev test mode, accept if signature is mock
-      if (process.env.NODE_ENV !== 'production') {
-        return true;
-      }
+  public verifyWebhookSignature(payload: string | Buffer, signature: string | undefined): boolean {
+    if (!this.webhookSecret || !signature || typeof signature !== 'string') {
       return false;
     }
 
@@ -211,7 +207,7 @@ export class PaymentProviderGateway {
         .digest('hex');
 
       const expectedBuf = Buffer.from(expectedHash, 'utf8');
-      const signatureBuf = Buffer.from(signature, 'utf8');
+      const signatureBuf = Buffer.from(signature.trim().toLowerCase(), 'utf8');
 
       if (expectedBuf.length !== signatureBuf.length) {
         return false;

@@ -115,7 +115,11 @@ interface MetricsData {
   };
 }
 
-export const MonitoringDashboard: React.FC = () => {
+interface MonitoringProps {
+  adminToken: string;
+}
+
+export const MonitoringDashboard: React.FC<MonitoringProps> = ({ adminToken }) => {
   const [metrics, setMetrics] = useState<MetricsData | null>(null);
   const [dlqJobs, setDlqJobs] = useState<DeadLetterJob[]>([]);
   const [loading, setLoading] = useState(true);
@@ -137,11 +141,13 @@ export const MonitoringDashboard: React.FC = () => {
   } | null>(null);
 
   const fetchMetrics = useCallback(async () => {
+    if (!adminToken) return;
     try {
       setIsRefreshing(true);
+      const headers = { Authorization: `Bearer ${adminToken}` };
       const [metricsRes, dlqRes, readyzRes] = await Promise.all([
-        fetch('/api/admin/metrics'),
-        fetch('/api/admin/queue/dlq'),
+        fetch('/api/admin/metrics', { headers }),
+        fetch('/api/admin/queue/dlq', { headers }),
         fetch('/readyz'),
       ]);
 
@@ -165,7 +171,7 @@ export const MonitoringDashboard: React.FC = () => {
       setIsRefreshing(false);
       setLoading(false);
     }
-  }, []);
+  }, [adminToken]);
 
   useEffect(() => {
     fetchMetrics();
@@ -179,6 +185,7 @@ export const MonitoringDashboard: React.FC = () => {
       setCircuitLoading(breakerName);
       const res = await fetch(`/api/admin/circuit-breakers/${encodeURIComponent(breakerName)}/trip`, {
         method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
       });
       if (res.ok) {
         setActionMessage(`Circuit breaker "${breakerName}" manually forced OPEN.`);
@@ -197,6 +204,7 @@ export const MonitoringDashboard: React.FC = () => {
       setCircuitLoading(breakerName);
       const res = await fetch(`/api/admin/circuit-breakers/${encodeURIComponent(breakerName)}/reset`, {
         method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
       });
       if (res.ok) {
         setActionMessage(`Circuit breaker "${breakerName}" reset to CLOSED (Healthy).`);
@@ -214,6 +222,7 @@ export const MonitoringDashboard: React.FC = () => {
     try {
       const res = await fetch(`/api/admin/queue/dlq/${encodeURIComponent(jobId)}/retry`, {
         method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
       });
       if (res.ok) {
         setActionMessage(`Job ${jobId} re-queued for processing.`);
@@ -232,6 +241,7 @@ export const MonitoringDashboard: React.FC = () => {
       setLoadTestError(null);
       const res = await fetch('/api/security/run-load-test', {
         method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
       });
       const data = await res.json();
       if (res.ok && data.report) {

@@ -107,8 +107,8 @@ class DualAuthorizationManager {
     if (!req) return { success: false, error: 'Request not found' };
     if (req.status !== 'PENDING') return { success: false, error: `Request already resolved: ${req.status}` };
 
-    // Enforce Two-Person / Four-Eyes Principle
-    if (req.initiatorId === params.approverId && process.env.NODE_ENV === 'production') {
+    // Enforce Two-Person / Four-Eyes Principle unconditionally across all environments
+    if (req.initiatorId === params.approverId) {
       return {
         success: false,
         error: 'Separation of duties violation: Initiator cannot approve their own high-risk request.',

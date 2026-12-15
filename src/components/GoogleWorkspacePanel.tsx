@@ -22,7 +22,10 @@ import {
   googleSignIn,
   logout,
   getAccessToken,
-  testFirestoreConnection,
+  authFetch,
+  saveWorkspaceRecordToFirestore,
+  loadWorkspaceRecordsFromFirestore,
+  WorkspaceRecordItem,
 } from '../lib/firebase.ts';
 import {
   createPaymentStatementDoc,
@@ -62,6 +65,8 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
   const [createdFormUrl, setCreatedFormUrl] = useState<string | null>(null);
   const [createdFormId, setCreatedFormId] = useState<string | null>(null);
   const [formResponses, setFormResponses] = useState<any[]>([]);
+  const [workspaceHistory, setWorkspaceHistory] = useState<WorkspaceRecordItem[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
 
   // Email form state
   const [recipientEmail, setRecipientEmail] = useState('');
@@ -82,10 +87,11 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
     return () => unsubscribe();
   }, []);
 
-  // When user is authenticated, refresh Drive files
+  // When user is authenticated, refresh Drive files & synced history
   useEffect(() => {
     if (token) {
       loadDriveFiles();
+      loadSyncedHistory();
     }
   }, [token]);
 
@@ -133,6 +139,77 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
     }
   };
 
+  const loadSyncedHistory = async () => {
+    setLoadingHistory(true);
+    try {
+      const firestoreRecords = await loadWorkspaceRecordsFromFirestore();
+      setWorkspaceHistory(firestoreRecords);
+    } catch (err: any) {
+      console.warn('Firestore workspace history unavailable:', err?.message || err);
+    } finally {
+      setLoadingHistory(false);
+    }
+
+    try {
+      const resp = await authFetch('/api/workspace/records');
+      if (resp.ok) {
+        const data = await resp.json();
+        if (Array.isArray(data.records) && data.records.length > 0) {
+          setWorkspaceHistory((prev) => {
+            if (prev.length > 0) return prev;
+            return data.records.map((r: any) => ({
+              id: `sql-${r.id}`,
+              ownerId: currentUser?.uid || '',
+              userEmail: r.userEmail || '',
+              service: r.service,
+              title: r.title,
+              resourceId: r.externalId || String(r.id),
+              url: r.url || '',
+            }));
+          });
+        }
+      }
+    } catch {
+      // Cloud SQL sync is best-effort when running without live proxy env
+    }
+  };
+
+  const persistWorkspaceActivity = async (entry: {
+    service: 'docs' | 'drive' | 'gmail' | 'forms';
+    title: string;
+    resourceId: string;
+    url: string;
+    details?: string;
+  }) => {
+    try {
+      await saveWorkspaceRecordToFirestore({
+        service: entry.service,
+        title: entry.title,
+        resourceId: entry.resourceId,
+        url: entry.url,
+      });
+    } catch (err: any) {
+      console.warn('Firestore record save failed:', err?.message || err);
+    }
+
+    try {
+      await authFetch('/api/workspace/records', {
+        method: 'POST',
+        body: JSON.stringify({
+          service: entry.service,
+          title: entry.title,
+          externalId: entry.resourceId,
+          url: entry.url,
+          details: entry.details,
+        }),
+      });
+    } catch {
+      // Best-effort Cloud SQL audit log
+    }
+
+    loadSyncedHistory();
+  };
+
   // User confirmed action execution
   const executeConfirmedAction = async () => {
     if (!confirmDialog) return;
@@ -155,6 +232,13 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
           type: 'success',
           text: `Google Doc "${result.title}" created successfully! Click the link below to open it in Google Docs.`,
         });
+        await persistWorkspaceActivity({
+          service: 'docs',
+          title: result.title,
+          resourceId: result.documentId,
+          url: result.url,
+          details: `Settlement statement for ${companyName}`,
+        });
       } else if (actionType === 'upload_drive') {
         setLoadingAction('Uploading to Google Drive...');
         const file = await uploadReceiptToDrive(accessToken, payload);
@@ -163,14 +247,28 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
           text: `File "${file.name}" uploaded to Google Drive.`,
         });
         loadDriveFiles();
+        await persistWorkspaceActivity({
+          service: 'drive',
+          title: file.name,
+          resourceId: file.id,
+          url: file.webViewLink || `https://drive.google.com/file/d/${file.id}/view`,
+          details: `Uploaded audit statement for ${businessId}`,
+        });
       } else if (actionType === 'send_email') {
         setLoadingAction('Sending Gmail message...');
-        await sendGmailReceipt(accessToken, payload);
+        const sent = await sendGmailReceipt(accessToken, payload);
         setFeedbackMsg({
           type: 'success',
           text: `Payment confirmation receipt sent via Gmail to ${payload.to}!`,
         });
         setRecipientEmail('');
+        await persistWorkspaceActivity({
+          service: 'gmail',
+          title: `Receipt to ${payload.to} (GH₵ ${payload.amountGhs})`,
+          resourceId: sent.id || payload.reference,
+          url: 'https://mail.google.com/mail/u/0/#sent',
+          details: payload.subject,
+        });
       } else if (actionType === 'create_form') {
         setLoadingAction('Creating Google Form...');
         const form = await createMerchantFeedbackForm(accessToken, payload.merchantName);
@@ -179,6 +277,13 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
         setFeedbackMsg({
           type: 'success',
           text: `Customer Survey Google Form created! Share the responder link with your buyers.`,
+        });
+        await persistWorkspaceActivity({
+          service: 'forms',
+          title: `${payload.merchantName} Customer Feedback Form`,
+          resourceId: form.formId,
+          url: form.responderUri,
+          details: 'Checkout experience survey form',
         });
       }
     } catch (err: any) {
@@ -679,6 +784,61 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
               )}
             </div>
           )}
+
+          {/* Synced Workspace Activity Feed (Firestore + Cloud SQL) */}
+          <div className="mt-6 p-6 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-900 dark:text-white">
+                  Synced Workspace Activity
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Documents, Drive backups, Gmail receipts, and Forms persisted to your account.
+                </p>
+              </div>
+              <button
+                onClick={loadSyncedHistory}
+                disabled={loadingHistory}
+                className="px-3 py-1.5 rounded-full text-xs font-semibold border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3 h-3 ${loadingHistory ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            {workspaceHistory.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">
+                No synced Workspace items yet. Generate a Doc, upload to Drive, send a Gmail receipt, or create a Form above.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-56 overflow-y-auto pr-1">
+                {workspaceHistory.map((item, idx) => (
+                  <div key={item.id || `${item.resourceId}-${idx}`} className="py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                          {item.service}
+                        </span>
+                        <span className="font-semibold text-slate-900 dark:text-white truncate">{item.title}</span>
+                      </div>
+                      <p className="text-[10px] font-mono text-slate-400 truncate mt-0.5">{item.resourceId}</p>
+                    </div>
+                    {item.url && (
+                      <a
+                        href={item.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 text-xs font-semibold flex items-center gap-1 shrink-0"
+                      >
+                        <span>Open</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

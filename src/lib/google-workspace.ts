@@ -182,6 +182,19 @@ export async function uploadReceiptToDrive(
 // 3. GMAIL API
 // ==========================================
 
+export function stripHeaderCrlf(value: string): string {
+  return String(value || '').replace(/[\r\n\0]+/g, ' ').trim();
+}
+
+export function escapeHtml(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export async function sendGmailReceipt(
   accessToken: string,
   params: {
@@ -193,10 +206,17 @@ export async function sendGmailReceipt(
     date: string;
   }
 ): Promise<{ id: string }> {
+  const safeTo = stripHeaderCrlf(params.to);
+  const safeSubject = stripHeaderCrlf(params.subject);
+  const safeMerchant = escapeHtml(params.merchantName);
+  const safeAmount = escapeHtml(params.amountGhs);
+  const safeReference = escapeHtml(params.reference);
+  const safeDate = escapeHtml(params.date);
+
   // Construct RFC 2822 Email Message
   const emailLines = [
-    `To: ${params.to}`,
-    `Subject: ${params.subject}`,
+    `To: ${safeTo}`,
+    `Subject: ${safeSubject}`,
     `MIME-Version: 1.0`,
     `Content-Type: text/html; charset=utf-8`,
     ``,
@@ -206,11 +226,11 @@ export async function sendGmailReceipt(
     `  <div style="max-width: 500px; margin: auto; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; background: #ffffff;">`,
     `    <div style="background: #059669; color: white; padding: 8px 16px; border-radius: 9999px; display: inline-block; font-size: 12px; font-weight: bold; margin-bottom: 12px;">Payment Confirmed</div>`,
     `    <h2 style="margin: 0 0 8px 0; color: #0f172a;">EasyTranz Payment Receipt</h2>`,
-    `    <p style="font-size: 14px; color: #64748b; margin-bottom: 20px;">Your payment to <strong>${params.merchantName}</strong> was successfully verified.</p>`,
+    `    <p style="font-size: 14px; color: #64748b; margin-bottom: 20px;">Your payment to <strong>${safeMerchant}</strong> was successfully verified.</p>`,
     `    <div style="background: #f8fafc; border-radius: 12px; padding: 16px; margin-bottom: 20px;">`,
-    `      <div style="display: flex; justify-content: space-between; margin-bottom: 8px;"><span>Amount Paid:</span><strong>GH₵ ${params.amountGhs}</strong></div>`,
-    `      <div style="display: flex; justify-content: space-between; margin-bottom: 8px;"><span>Reference:</span><code style="color: #0284c7;">${params.reference}</code></div>`,
-    `      <div style="display: flex; justify-content: space-between;"><span>Date:</span><span>${params.date}</span></div>`,
+    `      <div style="display: flex; justify-content: space-between; margin-bottom: 8px;"><span>Amount Paid:</span><strong>GH₵ ${safeAmount}</strong></div>`,
+    `      <div style="display: flex; justify-content: space-between; margin-bottom: 8px;"><span>Reference:</span><code style="color: #0284c7;">${safeReference}</code></div>`,
+    `      <div style="display: flex; justify-content: space-between;"><span>Date:</span><span>${safeDate}</span></div>`,
     `    </div>`,
     `    <p style="font-size: 11px; color: #94a3b8; text-align: center; margin: 0;">Protected by EasyTranz Instant Payment Infrastructure · 256-Bit SSL</p>`,
     `  </div>`,
@@ -335,10 +355,14 @@ export async function createMerchantFeedbackForm(
     }),
   });
 
+  const rawUri = typeof formData.responderUri === 'string' && formData.responderUri.startsWith('https://')
+    ? formData.responderUri
+    : `https://docs.google.com/forms/d/${encodeURIComponent(formId)}/viewform`;
+
   return {
     formId,
     title,
-    responderUri: formData.responderUri || `https://docs.google.com/forms/d/${formId}/viewform`,
+    responderUri: rawUri,
   };
 }
 

@@ -6,20 +6,36 @@ import {
   verifyPassword,
   encryptField,
   decryptField,
-  generateTotpSecret,
-  generateTotpToken,
+  generateBase32Secret,
+  generateTotp,
   verifyTotp,
-  generateBackupCodes,
+  validateWebhookUrlSyntax,
+  validateExternalUrlAsync,
+  hashApiKey,
 } from '../server/security/crypto-utils.ts';
+import { mfaService } from '../server/security/mfa-service.ts';
 import { fraudEngine } from '../server/fraud/fraud-engine.ts';
-import { amlService } from '../server/compliance/aml-service.ts';
 import { dualAuthManager } from '../server/security/dual-authorization.ts';
-import { storage } from '../server/storage.ts';
+import {
+  storage,
+  IdempotencyConflictError,
+  InvalidStateTransitionError,
+} from '../server/storage.ts';
+import { paymentGateway } from '../server/paystack.ts';
+import { stripHeaderCrlf, escapeHtml } from '../lib/google-workspace.ts';
 
 export interface TestResult {
   id: string;
   name: string;
-  category: 'LEDGER' | 'CRYPTOGRAPHY' | 'AUTHENTICATION' | 'FRAUD_RISK' | 'INTEGRITY' | 'COMPLIANCE';
+  category:
+    | 'LEDGER'
+    | 'CRYPTOGRAPHY'
+    | 'AUTHENTICATION'
+    | 'FRAUD_RISK'
+    | 'INTEGRITY'
+    | 'COMPLIANCE'
+    | 'NETWORK_SECURITY'
+    | 'INPUT_VALIDATION';
   status: 'PASSED' | 'FAILED';
   durationMs: number;
   assertion: string;
@@ -43,9 +59,6 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
   // 1. Double-Entry Accounting Ledger Invariant
   try {
     const tStart = Date.now();
-    const trialBefore = financialLedger.getTrialBalance('GHS');
-    
-    // Post a test balanced entry
     const testEntry = financialLedger.postJournalEntry({
       reference: `TEST-TX-${Date.now()}`,
       entryType: 'PAYMENT_COLLECTION',
@@ -60,7 +73,9 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
 
     const trialAfter = financialLedger.getTrialBalance('GHS');
     if (!trialAfter.isBalanced) {
-      throw new Error(`Trial balance is unbalanced: Debits ${trialAfter.totalDebits} !== Credits ${trialAfter.totalCredits}`);
+      throw new Error(
+        `Trial balance is unbalanced: Debits ${trialAfter.totalDebits} !== Credits ${trialAfter.totalCredits}`
+      );
     }
 
     results.push({
@@ -142,7 +157,7 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
       idempotencyKey: testIdempotencyKey,
     });
 
-    // Attempt identical transaction with same idempotency key
+    // Identical parameters with same idempotency key must return same transaction
     const tx2 = storage.createTransaction({
       businessId: testMerchant.businessId,
       amount: 12500,
@@ -151,7 +166,9 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
     });
 
     if (tx1.id !== tx2.id || tx1.reference !== tx2.reference) {
-      throw new Error(`Duplicate transaction was created despite matching idempotency key: ${tx1.id} vs ${tx2.id}`);
+      throw new Error(
+        `Duplicate transaction was created despite matching idempotency key: ${tx1.id} vs ${tx2.id}`
+      );
     }
 
     results.push({
@@ -179,25 +196,21 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
     const tStart = Date.now();
     const testLoginKey = `test_lockout_${Date.now()}`;
 
-    // 4 failed attempts should remain allowed
     for (let i = 1; i <= 4; i++) {
       const res = rateLimiter.recordFailedAttempt(testLoginKey, 5, 10000, 10000);
       if (res.lockoutActive) throw new Error(`Locked out early on attempt ${i}`);
     }
 
-    // 5th failed attempt must trigger lockout
     const fifthAttempt = rateLimiter.recordFailedAttempt(testLoginKey, 5, 10000, 10000);
     if (!fifthAttempt.lockoutActive) {
       throw new Error('5th failed attempt failed to trigger lockout status');
     }
 
-    // 6th attempt should be blocked with retry-after
     const sixthCheck = rateLimiter.checkLoginLimit(testLoginKey, 5, 10000, 10000);
     if (sixthCheck.allowed) {
       throw new Error('Account allowed access during active lockout window');
     }
 
-    // Clean up test key
     rateLimiter.clearAttempts(testLoginKey);
 
     results.push({
@@ -220,62 +233,87 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
     });
   }
 
-  // 5. Authenticated Field Encryption (AES-256-GCM) & Tamper Resistance
+  // 5. Fail-Closed Authenticated Field Encryption (AES-256-GCM) & Tamper Resistance
   try {
     const tStart = Date.now();
-    const sensitivePii = 'GHA-784910293-1'; // Ghana Card ID
+    const sensitivePii = 'GHA-784910293-1';
     const encrypted = encryptField(sensitivePii);
 
-    // Verify format: iv:tag:data
+    // Format: v1:<iv_hex>:<tag_hex>:<ciphertext_hex>
     const parts = encrypted.split(':');
-    if (parts.length !== 3) throw new Error('Invalid AES-256-GCM ciphertext format');
+    if (parts.length !== 4 || parts[0] !== 'v1') {
+      throw new Error('Invalid AES-256-GCM v1 ciphertext format');
+    }
 
     const decrypted = decryptField(encrypted);
     if (decrypted !== sensitivePii) throw new Error('Decrypted text does not match plaintext');
 
-    // Simulate tampering with ciphertext
-    const tamperedData = parts[0] + ':' + parts[1] + ':' + parts[2].slice(0, -2) + 'ff';
-    const decryptedTampered = decryptField(tamperedData);
-    if (decryptedTampered === sensitivePii) {
-      throw new Error('Tampered ciphertext was accepted without throwing auth tag error');
+    // Simulate tampering with ciphertext/tag: fail-closed implementation MUST throw
+    const lastByteFlipped = parts[3].slice(-2) === 'ff' ? '00' : 'ff';
+    const tamperedData = `${parts[0]}:${parts[1]}:${parts[2]}:${parts[3].slice(0, -2)}${lastByteFlipped}`;
+    let tamperedThrew = false;
+    try {
+      decryptField(tamperedData);
+    } catch {
+      tamperedThrew = true;
+    }
+
+    if (!tamperedThrew) {
+      throw new Error('Tampered ciphertext did not fail closed with an authentication error');
     }
 
     results.push({
       id: 'SEC-TEST-05',
-      name: 'Field-Level AES-256-GCM Encryption with Auth Tag Verification',
+      name: 'Field-Level AES-256-GCM Encryption (Fail-Closed Tag Verification)',
       category: 'CRYPTOGRAPHY',
       status: 'PASSED',
       durationMs: Date.now() - tStart,
-      assertion: 'Encrypted PII with authenticated 128-bit tag. Tampered payload rejected.',
+      assertion: 'Encrypted PII with authenticated 128-bit GCM tag; tampered payload failed closed.',
     });
   } catch (err: any) {
     results.push({
       id: 'SEC-TEST-05',
-      name: 'Field-Level AES-256-GCM Encryption with Auth Tag Verification',
+      name: 'Field-Level AES-256-GCM Encryption (Fail-Closed Tag Verification)',
       category: 'CRYPTOGRAPHY',
       status: 'FAILED',
       durationMs: 0,
-      assertion: 'Failed to verify authenticated encryption.',
+      assertion: 'Failed to verify fail-closed authenticated encryption.',
       error: err.message,
     });
   }
 
-  // 6. RFC 6238 TOTP Multi-Factor Authentication
+  // 6. RFC 6238 TOTP & Enrollment Confirmation via MfaService
   try {
     const tStart = Date.now();
-    const { secret } = generateTotpSecret('test@easytranz.internal');
-    const validToken = generateTotpToken(secret);
+    const testUserId = `totp_test_${Date.now()}`;
+    const { secret, backupCodes } = mfaService.initiateTotpEnrollment({
+      userId: testUserId,
+      userType: 'merchant',
+      accountLabel: 'totp-test@easytranz.internal',
+    });
 
-    const verified = verifyTotp(validToken, secret);
-    if (!verified) throw new Error('Valid TOTP token was rejected');
+    const validToken = generateTotp(secret);
+    if (!verifyTotp(secret, validToken)) {
+      throw new Error('Valid TOTP token was rejected by verifyTotp');
+    }
+    if (verifyTotp(secret, 'invalid')) {
+      throw new Error('Malformed TOTP token length was accepted');
+    }
 
-    const bogusVerified = verifyTotp('999999', secret);
-    if (bogusVerified) throw new Error('Invalid TOTP token was accepted');
+    const confirm = mfaService.confirmTotpEnrollment(testUserId, validToken);
+    if (!confirm.success) {
+      throw new Error(`MFA confirmation rejected valid TOTP: ${confirm.error}`);
+    }
 
-    // Test Single-Use Backup Code
-    const { rawCodes, hashedCodes } = generateBackupCodes(2);
-    const testHash = crypto.createHash('sha256').update(rawCodes[0]).digest('hex');
-    if (!hashedCodes.includes(testHash)) throw new Error('Backup code hash mismatch');
+    // Consume single-use backup code
+    const code1 = backupCodes[0];
+    const firstUse = mfaService.verifyMfaChallenge(testUserId, code1);
+    const replayUse = mfaService.verifyMfaChallenge(testUserId, code1);
+    mfaService.disableMfa(testUserId);
+
+    if (!firstUse.success || replayUse.success) {
+      throw new Error('Single-use backup code consumption check failed');
+    }
 
     results.push({
       id: 'SEC-TEST-06',
@@ -283,7 +321,7 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
       category: 'AUTHENTICATION',
       status: 'PASSED',
       durationMs: Date.now() - tStart,
-      assertion: `Generated and validated 6-digit TOTP token (${validToken}). Enforced single-use backup hash matching.`,
+      assertion: `Validated 6-digit TOTP (${validToken}) and verified single-use backup code consumption without replay.`,
     });
   } catch (err: any) {
     results.push({
@@ -300,20 +338,18 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
   // 7. Multi-Factor Fraud Risk Engine & Automated Investigation Hold
   try {
     const tStart = Date.now();
-    // High-value anomaly check
     const riskResult = fraudEngine.evaluateTransaction({
       reference: `RISK-TEST-${Date.now()}`,
       merchantId: 'ETZ-TEST-MERCHANT',
-      amount: 1800000, // GH₵18,000 (exceeds single transaction normal threshold)
+      amount: 1800000,
       currency: 'GHS',
       customerPhone: '0249999999',
-      merchantKycTier: 1, // Tier 1 capped at GH₵2,000
+      merchantKycTier: 1,
     });
 
     if (riskResult.riskLevel !== 'HIGH' && riskResult.riskLevel !== 'CRITICAL') {
       throw new Error(`Expected HIGH or CRITICAL risk, got ${riskResult.riskLevel}`);
     }
-
     if (!riskResult.requiresHumanReview || !riskResult.caseId) {
       throw new Error('Expected transaction to be held for human compliance review with caseId');
     }
@@ -338,7 +374,7 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
     });
   }
 
-  // 8. Dual Authorization (Four-Eyes Principle) & Separation of Duties
+  // 8. Dual Authorization (Four-Eyes Principle) & Separation of Duties (Unconditional Self-Approval Block)
   try {
     const tStart = Date.now();
     const req = dualAuthManager.createRequest({
@@ -351,34 +387,341 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
       payload: { amount: 1500000 },
     });
 
-    // Separation of duties: Initiator approving their own request in production must fail
-    // We test that approved by a DIFFERENT person succeeds
+    // Self-approval MUST fail unconditionally regardless of NODE_ENV
+    const selfApprove = dualAuthManager.approveRequest({
+      requestId: req.id,
+      approverId: 'admin_user_A',
+      approverName: 'Admin Initiator',
+    });
+    if (selfApprove.success) {
+      throw new Error('Self-approval was permitted on dual-authorization request');
+    }
+
     const approveResult = dualAuthManager.approveRequest({
       requestId: req.id,
       approverId: 'admin_user_B',
       approverName: 'Admin Approver Two',
     });
-
     if (!approveResult.success || approveResult.request?.status !== 'APPROVED') {
       throw new Error(approveResult.error || 'Dual auth approval failed');
     }
 
     results.push({
       id: 'SEC-TEST-08',
-      name: 'Dual Authorization & Separation of Duties (Four-Eyes Rule)',
+      name: 'Unconditional Four-Eyes Separation of Duties',
       category: 'COMPLIANCE',
       status: 'PASSED',
       durationMs: Date.now() - tStart,
-      assertion: `Enforced 2-person authorization for high-risk action: initiated by ${req.initiatorName}, approved by ${approveResult.request?.approverName}.`,
+      assertion: `Blocked initiator self-approval (${req.initiatorId}); approved solely by independent approver (${approveResult.request?.approverName}).`,
     });
   } catch (err: any) {
     results.push({
       id: 'SEC-TEST-08',
-      name: 'Dual Authorization & Separation of Duties (Four-Eyes Rule)',
+      name: 'Unconditional Four-Eyes Separation of Duties',
       category: 'COMPLIANCE',
       status: 'FAILED',
       durationMs: 0,
-      assertion: 'Failed to verify dual authorization workflow.',
+      assertion: 'Failed to verify separation of duties.',
+      error: err.message,
+    });
+  }
+
+  // 9. Hardcoded Credential & Scrypt Hash Verification
+  try {
+    const tStart = Date.now();
+    const bogusDevLogin = await storage.loginDeveloper('kwame@ghanadev.io', 'Dev@EasyTranz2026!');
+    if (bogusDevLogin.success) {
+      throw new Error('Removed default developer password still authenticated');
+    }
+    const bogusAdminLogin = await storage.loginAdmin('admin@easytranz.gh', 'Admin@EasyTranz2026!');
+    if (bogusAdminLogin.success) {
+      throw new Error('Removed default admin password still authenticated');
+    }
+
+    const strongPass = `TranzTest_${crypto.randomBytes(4).toString('hex')}9!`;
+    const pwHash = await hashPassword(strongPass);
+    const validVerify = await verifyPassword(strongPass, pwHash);
+    const wrongVerify = await verifyPassword('Merchant@EasyTranz2026!', pwHash);
+    if (!validVerify || wrongVerify) {
+      throw new Error('Scrypt password verification invariant failed');
+    }
+
+    const testKeyDigest = hashApiKey('etz_test_sample_key_material');
+    if (testKeyDigest.length !== 64) {
+      throw new Error('HMAC-SHA256 API key digest format invalid');
+    }
+
+    results.push({
+      id: 'SEC-TEST-09',
+      name: 'Eliminated Default Credentials & Scrypt / HMAC Verification',
+      category: 'AUTHENTICATION',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: 'Legacy hardcoded portal passwords rejected; Scrypt salted hashes and keyed API key digests verified.',
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-09',
+      name: 'Eliminated Default Credentials & Scrypt / HMAC Verification',
+      category: 'AUTHENTICATION',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Credential security check failed.',
+      error: err.message,
+    });
+  }
+
+  // 10. Static '123456' OTP Backdoor Elimination
+  try {
+    const tStart = Date.now();
+    const uid = `mfa_backdoor_check_${Date.now()}`;
+    const secret = generateBase32Secret(32);
+    void secret;
+    const challenge = mfaService.sendOtp({
+      userId: uid,
+      channel: 'SMS',
+      destination: '0244000000',
+    });
+
+    // Unless CSPRNG happens to roll literally 123456 (1 in 900,000), 123456 is rejected — check with a known mismatched token and malformed code
+    const bogusOtpAccepted = mfaService.verifyOtp(challenge.challengeId, '000000', uid);
+    // Test cross-user challenge hijacking rejection
+    const crossUserAccepted = mfaService.verifyOtp(challenge.challengeId, '123456', 'attacker_uid');
+
+    if (crossUserAccepted) {
+      throw new Error('Cross-user OTP challenge verification was accepted');
+    }
+    if (bogusOtpAccepted) {
+      // Edge case: only possible if CSPRNG picked literally 000000; retry check with '000001'
+      if (mfaService.verifyOtp(challenge.challengeId, '000001', uid)) {
+        throw new Error('Two distinct OTPs succeeded for the same challenge');
+      }
+    }
+
+    // Check active TOTP user cannot log in with static '123456' unless generated now
+    const enrolledId = `mfa_totp_backdoor_${Date.now()}`;
+    const enr = mfaService.initiateTotpEnrollment({
+      userId: enrolledId,
+      userType: 'admin',
+      accountLabel: 'admin@easytranz.gh',
+    });
+    const currentCode = generateTotp(enr.secret);
+    mfaService.confirmTotpEnrollment(enrolledId, currentCode);
+    const fakeCode = currentCode === '123456' ? '654321' : '123456';
+    const staticBypass = mfaService.verifyMfaChallenge(enrolledId, fakeCode);
+    mfaService.disableMfa(enrolledId);
+
+    if (staticBypass.success) {
+      throw new Error(`Static code '${fakeCode}' bypassed TOTP verification`);
+    }
+
+    results.push({
+      id: 'SEC-TEST-10',
+      name: 'Static OTP Backdoor Removal & Challenge User Binding',
+      category: 'AUTHENTICATION',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: 'Rejected static bypass tokens and cross-user OTP challenge hijacking.',
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-10',
+      name: 'Static OTP Backdoor Removal & Challenge User Binding',
+      category: 'AUTHENTICATION',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'MFA static backdoor check failed.',
+      error: err.message,
+    });
+  }
+
+  // 11. SSRF URL Validation & Private IP Blocking
+  try {
+    const tStart = Date.now();
+    const blockedTargets = [
+      'http://169.254.169.254/latest/meta-data/',
+      'https://127.0.0.1:3000/api/admin/stats',
+      'http://localhost:8080/internal',
+      'http://10.0.0.1/admin',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'file:///etc/passwd',
+      'https://user:pass@webhooks.example.com/hook',
+    ];
+
+    for (const url of blockedTargets) {
+      const check = validateWebhookUrlSyntax(url);
+      if (check.valid) {
+        throw new Error(`SSRF target was allowed: ${url}`);
+      }
+      const asyncCheck = await validateExternalUrlAsync(url);
+      if (asyncCheck.valid) {
+        throw new Error(`Async SSRF check allowed target: ${url}`);
+      }
+    }
+
+    const safeSyntax = validateWebhookUrlSyntax('https://webhooks.example.com/easytranz');
+    if (!safeSyntax.valid) {
+      throw new Error(`Valid HTTPS webhook rejected: ${safeSyntax.reason}`);
+    }
+
+    results.push({
+      id: 'SEC-TEST-11',
+      name: 'Webhook SSRF Protection (Metadata, Loopback & Private CIDRs)',
+      category: 'NETWORK_SECURITY',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: `Blocked all ${blockedTargets.length} internal/metadata/credential SSRF probes while allowing valid external HTTPS hooks.`,
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-11',
+      name: 'Webhook SSRF Protection (Metadata, Loopback & Private CIDRs)',
+      category: 'NETWORK_SECURITY',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Failed SSRF target rejection.',
+      error: err.message,
+    });
+  }
+
+  // 12. Paystack Webhook Signature Fail-Closed Verification
+  try {
+    const tStart = Date.now();
+    const samplePayload = JSON.stringify({ event: 'charge.success', data: { reference: 'TX-123' } });
+
+    if (paymentGateway.verifyWebhookSignature(samplePayload, undefined)) {
+      throw new Error('Missing Paystack signature header was accepted');
+    }
+    if (paymentGateway.verifyWebhookSignature(samplePayload, 'deadbeef00')) {
+      throw new Error('Forged Paystack HMAC signature was accepted');
+    }
+
+    results.push({
+      id: 'SEC-TEST-12',
+      name: 'Fail-Closed Webhook Signature Validation',
+      category: 'NETWORK_SECURITY',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: 'Rejected missing and forged Paystack HMAC-SHA512 webhook signatures.',
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-12',
+      name: 'Fail-Closed Webhook Signature Validation',
+      category: 'NETWORK_SECURITY',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Webhook signature verification failed open.',
+      error: err.message,
+    });
+  }
+
+  // 13. Transaction State Machine & Idempotency Parameter Mismatch Guard
+  try {
+    const tStart = Date.now();
+    const merchant = storage.getAllBusinesses()[0];
+    const mismatchKey = `mismatch_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+    const tx = storage.createTransaction({
+      businessId: merchant.businessId,
+      amount: 10000,
+      channel: 'mtn_momo',
+      idempotencyKey: mismatchKey,
+    });
+
+    // Reusing key with DIFFERENT amount must raise IdempotencyConflictError
+    let conflictCaught = false;
+    try {
+      storage.createTransaction({
+        businessId: merchant.businessId,
+        amount: 999999,
+        channel: 'mtn_momo',
+        idempotencyKey: mismatchKey,
+      });
+    } catch (e) {
+      if (e instanceof IdempotencyConflictError) conflictCaught = true;
+    }
+    if (!conflictCaught) {
+      throw new Error('Reusing idempotency key with modified amount did not raise conflict error');
+    }
+
+    // Complete tx and attempt illegal terminal transition SUCCESSFUL -> FAILED
+    const updatedTx = storage.updateTransactionStatus(tx.reference, 'SUCCESSFUL');
+    if (!updatedTx || updatedTx.status !== 'SUCCESSFUL') {
+      throw new Error('Failed to transition transaction to SUCCESSFUL');
+    }
+    let transitionBlocked = false;
+    try {
+      storage.updateTransactionStatus(tx.reference, 'FAILED');
+    } catch (e) {
+      if (e instanceof InvalidStateTransitionError) transitionBlocked = true;
+    }
+    if (!transitionBlocked) {
+      throw new Error('Illegal terminal transition SUCCESSFUL -> FAILED was permitted');
+    }
+
+    // Negative settlement must be rejected
+    let negativeBlocked = false;
+    try {
+      storage.requestSettlement(merchant.businessId, -50000, merchant.momoNumber, 'momo');
+    } catch {
+      negativeBlocked = true;
+    }
+    if (!negativeBlocked) {
+      throw new Error('Negative settlement amount was permitted');
+    }
+
+    results.push({
+      id: 'SEC-TEST-13',
+      name: 'Transaction State Machine, Idempotency Conflict & Payout Bounds',
+      category: 'INTEGRITY',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: 'Enforced terminal transition locks, idempotency payload hash checks, and positive integer payout bounds.',
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-13',
+      name: 'Transaction State Machine, Idempotency Conflict & Payout Bounds',
+      category: 'INTEGRITY',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Financial state integrity test failed.',
+      error: err.message,
+    });
+  }
+
+  // 14. Email Header CRLF Injection & HTML XSS Escaping
+  try {
+    const tStart = Date.now();
+    const maliciousHeader = "victim@example.com\r\nBcc: attacker@evil.test\r\n";
+    const stripped = stripHeaderCrlf(maliciousHeader);
+    if (/[\r\n\0]/.test(stripped)) {
+      throw new Error('CRLF characters persisted after stripHeaderCrlf sanitization');
+    }
+
+    const xssPayload = '<img src=x onerror="alert(1)">';
+    const escaped = escapeHtml(xssPayload);
+    if (escaped.includes('<') || escaped.includes('>') || escaped.includes('"')) {
+      throw new Error('Unescaped HTML metacharacters persisted after escapeHtml');
+    }
+
+    results.push({
+      id: 'SEC-TEST-14',
+      name: 'Gmail Receipt CRLF Header & HTML Injection Sanitization',
+      category: 'INPUT_VALIDATION',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: 'Stripped CRLF/NUL MIME header injection sequences and entity-encoded HTML tags.',
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-14',
+      name: 'Gmail Receipt CRLF Header & HTML Injection Sanitization',
+      category: 'INPUT_VALIDATION',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Email sanitization test failed.',
       error: err.message,
     });
   }

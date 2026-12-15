@@ -151,6 +151,36 @@ export class DistributedRateLimiter {
       windowMs: 10 * 60 * 1000,
       maxRequests: 5,
     },
+    AUTH_ATTEMPTS: {
+      key: 'auth_attempts',
+      maxTokens: 20,
+      refillRatePerSec: 20 / 900,
+      windowMs: 15 * 60 * 1000,
+      maxRequests: 20,
+      lockoutThreshold: 20,
+      lockoutDurationSec: 900,
+    },
+    CHECKOUT_INIT: {
+      key: 'checkout_init',
+      maxTokens: 30,
+      refillRatePerSec: 0.5,
+      windowMs: 60 * 1000,
+      maxRequests: 30,
+    },
+    API_MERCHANT: {
+      key: 'api_merchant',
+      maxTokens: 150,
+      refillRatePerSec: 5,
+      windowMs: 60 * 1000,
+      maxRequests: 300,
+    },
+    WEBHOOK_DELIVERY: {
+      key: 'webhook_delivery',
+      maxTokens: 300,
+      refillRatePerSec: 10,
+      windowMs: 60 * 1000,
+      maxRequests: 600,
+    },
   };
 
   constructor(adapter?: DistributedCacheAdapter) {
@@ -167,7 +197,9 @@ export class DistributedRateLimiter {
   ): Promise<RateLimitStatus> {
     this.metrics.totalEvaluations++;
 
-    const policy = typeof policyName === 'string' ? this.policies[policyName] : policyName;
+    const policy =
+      (typeof policyName === 'string' ? this.policies[policyName] : policyName) ||
+      this.policies.API_CHECKOUT;
     const bucketKey = `${dimension}:${policy.key}:${identifier}`;
     const now = Date.now();
 

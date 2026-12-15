@@ -28,8 +28,9 @@ import {
 import { ApiKey, WebhookEndpoint, WebhookDelivery, DeveloperAccount, SmsMessage } from '../types/index.ts';
 
 export const DeveloperPortal: React.FC = () => {
-  // Developer Auth State
+  // Developer Auth State (Bearer token held strictly in memory)
   const [currentDeveloper, setCurrentDeveloper] = useState<DeveloperAccount | null>(null);
+  const [devToken, setDevToken] = useState<string | null>(null);
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -54,15 +55,19 @@ export const DeveloperPortal: React.FC = () => {
   const [newKeyEnv, setNewKeyEnv] = useState<'test' | 'live'>('test');
   const [newKeyScopes, setNewKeyScopes] = useState<string[]>(['payments:write', 'payments:read']);
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
 
   // Webhooks state
   const [webhooks, setWebhooks] = useState<WebhookEndpoint[]>([]);
   const [webhookDeliveries, setWebhookDeliveries] = useState<WebhookDelivery[]>([]);
   const [newWebhookUrl, setNewWebhookUrl] = useState('');
+  const [webhookError, setWebhookError] = useState<string | null>(null);
+  const [createdWebhookSecret, setCreatedWebhookSecret] = useState<string | null>(null);
   const [isSubmittingWebhook, setIsSubmittingWebhook] = useState(false);
 
   // Playground state
+  const [playgroundApiKey, setPlaygroundApiKey] = useState('');
   const [playgroundAmount, setPlaygroundAmount] = useState('2500'); // 25.00 GHS
   const [playgroundEmail, setPlaygroundEmail] = useState('shopper@example.com');
   const [playgroundResponse, setPlaygroundResponse] = useState<string | null>(null);
@@ -71,30 +76,30 @@ export const DeveloperPortal: React.FC = () => {
   // Code example language tab
   const [codeLang, setCodeLang] = useState<'curl' | 'node' | 'python' | 'php'>('curl');
 
-  // Load session or check stored developer
+  // Purge any legacy insecure localStorage entries on mount
   useEffect(() => {
-    const savedDev = localStorage.getItem('easytranz_dev_user');
-    if (savedDev) {
-      try {
-        const parsed = JSON.parse(savedDev);
-        setCurrentDeveloper(parsed);
-      } catch (e) {
-        localStorage.removeItem('easytranz_dev_user');
-      }
-    }
+    try {
+      localStorage.removeItem('easytranz_dev_user');
+    } catch {}
   }, []);
 
   useEffect(() => {
-    if (currentDeveloper) {
-      loadKeys(currentDeveloper.id);
-      loadWebhooks(currentDeveloper.id);
+    if (currentDeveloper && devToken) {
+      loadKeys(currentDeveloper.id, devToken);
+      loadWebhooks(currentDeveloper.id, devToken);
     }
-  }, [currentDeveloper]);
+  }, [currentDeveloper, devToken]);
 
-  const loadKeys = async (devId: string) => {
+  const loadKeys = async (devId: string, token: string) => {
     setLoadingKeys(true);
     try {
-      const res = await fetch(`/api/developer/${devId}/keys`);
+      const res = await fetch(`/api/developer/${encodeURIComponent(devId)}/keys`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        handleSignOut();
+        return;
+      }
       const data = await res.json();
       setApiKeys(Array.isArray(data) ? data : []);
     } catch (e) {
@@ -104,11 +109,12 @@ export const DeveloperPortal: React.FC = () => {
     }
   };
 
-  const loadWebhooks = async (devId: string) => {
+  const loadWebhooks = async (devId: string, token: string) => {
     try {
+      const headers = { Authorization: `Bearer ${token}` };
       const [whRes, delRes] = await Promise.all([
-        fetch(`/api/developer/${devId}/webhooks`),
-        fetch(`/api/developer/webhooks/deliveries`),
+        fetch(`/api/developer/${encodeURIComponent(devId)}/webhooks`, { headers }),
+        fetch(`/api/developer/webhooks/deliveries`, { headers }),
       ]);
       const whData = await whRes.json();
       const delData = await delRes.json();
@@ -129,6 +135,9 @@ export const DeveloperPortal: React.FC = () => {
         if (!authFullName || !authEmail || !authPassword || !authAppName || !authPhone) {
           throw new Error('Please fill in all required fields including phone number for SMS.');
         }
+        if (authPassword.length < 8 || !/[A-Z]/.test(authPassword) || !/[a-z]/.test(authPassword) || !/\d/.test(authPassword)) {
+          throw new Error('Password must be at least 8 characters with uppercase, lowercase, and a number.');
+        }
 
         const res = await fetch('/api/developer/register', {
           method: 'POST',
@@ -148,17 +157,17 @@ export const DeveloperPortal: React.FC = () => {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Registration failed');
 
+        setDevToken(data.token);
         setCurrentDeveloper(data.developer);
-        localStorage.setItem('easytranz_dev_user', JSON.stringify(data.developer));
         if (data.sms) {
           setDevRegistrationSms(data.sms);
         }
         if (data.rawSecretKey) {
           setRevealedSecret(data.rawSecretKey);
+          setPlaygroundApiKey(data.rawSecretKey);
           setShowKeyModal(true);
         }
       } else {
-        // Sign In
         if (!authEmail || !authPassword) {
           throw new Error('Please enter email and password.');
         }
@@ -175,8 +184,8 @@ export const DeveloperPortal: React.FC = () => {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Authentication failed');
 
+        setDevToken(data.token);
         setCurrentDeveloper(data.developer);
-        localStorage.setItem('easytranz_dev_user', JSON.stringify(data.developer));
       }
     } catch (err: any) {
       setAuthError(err.message || 'Authentication error.');
@@ -185,30 +194,34 @@ export const DeveloperPortal: React.FC = () => {
     }
   };
 
-  const handleFillDemoDev = () => {
-    setAuthEmail('developer@easytranz.internal');
-    setAuthPassword('Dev@EasyTranz2026!');
-    setAuthFullName('Kofi Owusu');
-    setAuthPhone('0244001122');
-    setAuthAppName('PayPoint Checkout Gateway');
-    setAuthOrg('Owusu Digital Labs');
-  };
-
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
+    const activeTok = devToken;
     setCurrentDeveloper(null);
-    localStorage.removeItem('easytranz_dev_user');
+    setDevToken(null);
     setApiKeys([]);
     setWebhooks([]);
+    setRevealedSecret(null);
+    setPlaygroundApiKey('');
+    setAuthPassword('');
+    if (activeTok) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${activeTok}` },
+      }).catch(() => {});
+    }
   };
 
   const handleCreateKey = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentDeveloper) return;
+    if (!currentDeveloper || !devToken) return;
 
     try {
-      const res = await fetch(`/api/developer/${currentDeveloper.id}/keys`, {
+      const res = await fetch(`/api/developer/${encodeURIComponent(currentDeveloper.id)}/keys`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devToken}`,
+        },
         body: JSON.stringify({
           name: newKeyName,
           environment: newKeyEnv,
@@ -219,7 +232,8 @@ export const DeveloperPortal: React.FC = () => {
       const data = await res.json();
       if (res.ok) {
         setRevealedSecret(data.rawSecretKey);
-        loadKeys(currentDeveloper.id);
+        setPlaygroundApiKey(data.rawSecretKey);
+        loadKeys(currentDeveloper.id, devToken);
       }
     } catch (err) {
       console.error(err);
@@ -227,10 +241,14 @@ export const DeveloperPortal: React.FC = () => {
   };
 
   const handleRevokeKey = async (keyId: string) => {
-    if (!confirm('Are you sure you want to revoke this API key? Applications using it will immediately fail.')) return;
+    if (!devToken) return;
     try {
-      await fetch(`/api/developer/keys/${keyId}/revoke`, { method: 'POST' });
-      if (currentDeveloper) loadKeys(currentDeveloper.id);
+      await fetch(`/api/developer/keys/${encodeURIComponent(keyId)}/revoke`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${devToken}` },
+      });
+      setConfirmRevokeId(null);
+      if (currentDeveloper) loadKeys(currentDeveloper.id, devToken);
     } catch (e) {
       console.error(e);
     }
@@ -238,25 +256,36 @@ export const DeveloperPortal: React.FC = () => {
 
   const handleCreateWebhook = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newWebhookUrl || !currentDeveloper) return;
+    if (!newWebhookUrl || !currentDeveloper || !devToken) return;
     setIsSubmittingWebhook(true);
+    setWebhookError(null);
+    setCreatedWebhookSecret(null);
 
     try {
-      const res = await fetch(`/api/developer/${currentDeveloper.id}/webhooks`, {
+      const res = await fetch(`/api/developer/${encodeURIComponent(currentDeveloper.id)}/webhooks`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devToken}`,
+        },
         body: JSON.stringify({
           url: newWebhookUrl,
           events: ['transaction.created', 'transaction.successful', 'transaction.failed'],
         }),
       });
 
+      const data = await res.json();
       if (res.ok) {
         setNewWebhookUrl('');
-        loadWebhooks(currentDeveloper.id);
+        if (data.secret) {
+          setCreatedWebhookSecret(data.secret);
+        }
+        loadWebhooks(currentDeveloper.id, devToken);
+      } else {
+        setWebhookError(data.message || data.error || 'Webhook URL rejected by security policy.');
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      setWebhookError(e.message || 'Failed to add webhook.');
     } finally {
       setIsSubmittingWebhook(false);
     }
@@ -266,15 +295,21 @@ export const DeveloperPortal: React.FC = () => {
     setIsRunningPlayground(true);
     setPlaygroundResponse(null);
 
-    const activeKey = apiKeys.find((k) => k.status === 'active');
-    const authHeader = activeKey?.rawKey ? `Bearer ${activeKey.rawKey}` : 'Bearer etz_test_sandbox_secret';
+    if (!playgroundApiKey.trim()) {
+      setPlaygroundResponse(JSON.stringify({
+        error: 'API Key Required',
+        message: 'Create an API key under "My API Keys" or paste your secret key above before calling /v1/checkout.',
+      }, null, 2));
+      setIsRunningPlayground(false);
+      return;
+    }
 
     try {
       const res = await fetch('/v1/checkout', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: authHeader,
+          Authorization: `Bearer ${playgroundApiKey.trim()}`,
         },
         body: JSON.stringify({
           amount: Number(playgroundAmount),
@@ -471,17 +506,22 @@ export const DeveloperPortal: React.FC = () => {
               )}
             </button>
 
-            {/* Quick Demo Fill Helper */}
-            <div className="pt-2 text-center">
-              <button
-                type="button"
-                onClick={handleFillDemoDev}
-                className="text-[11px] font-semibold text-blue-600 dark:text-cyan-400 hover:underline inline-flex items-center gap-1"
-              >
-                <Sparkles className="w-3 h-3" />
-                <span>Fill Demo Developer Credentials</span>
-              </button>
-            </div>
+            {/* Signup guidance instead of hardcoded demo credentials */}
+            {authMode === 'signin' && (
+              <div className="pt-2 text-center text-[11px] text-slate-500">
+                Need sandbox or production API credentials?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signup');
+                    setAuthError(null);
+                  }}
+                  className="font-semibold text-blue-600 dark:text-cyan-400 hover:underline"
+                >
+                  Create a developer account
+                </button>
+              </div>
+            )}
           </form>
         </div>
       </div>
@@ -687,12 +727,29 @@ export const DeveloperPortal: React.FC = () => {
                       <td className="px-6 py-4 text-slate-500">{new Date(key.createdAt).toLocaleDateString()}</td>
                       <td className="px-6 py-4 text-right">
                         {key.status === 'active' && (
-                          <button
-                            onClick={() => handleRevokeKey(key.id)}
-                            className="text-xs text-red-600 hover:text-red-700 font-semibold"
-                          >
-                            Revoke
-                          </button>
+                          confirmRevokeId === key.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                onClick={() => handleRevokeKey(key.id)}
+                                className="px-2.5 py-1 text-[11px] font-bold text-white bg-red-600 hover:bg-red-700 rounded-full"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                onClick={() => setConfirmRevokeId(null)}
+                                className="px-2.5 py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-700"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              onClick={() => setConfirmRevokeId(key.id)}
+                              className="text-xs text-red-600 hover:text-red-700 font-semibold"
+                            >
+                              Revoke
+                            </button>
+                          )
                         )}
                       </td>
                     </tr>
@@ -712,6 +769,19 @@ export const DeveloperPortal: React.FC = () => {
             <p className="text-xs text-slate-500 leading-relaxed">
               Receive real-time notifications for payment states like <code className="font-mono text-emerald-600">transaction.successful</code> and <code className="font-mono text-red-600">transaction.failed</code>. All webhooks are signed using HMAC-SHA256 with header <code className="font-mono text-blue-600">x-easytranz-signature</code>.
             </p>
+
+            {webhookError && (
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
+                {webhookError}
+              </div>
+            )}
+
+            {createdWebhookSecret && (
+              <div className="p-3.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 rounded-2xl text-xs text-amber-800 dark:text-amber-300 space-y-1">
+                <div className="font-bold">Webhook Signing Secret (Displayed Once):</div>
+                <code className="block font-mono font-bold break-all text-blue-700 dark:text-cyan-300">{createdWebhookSecret}</code>
+              </div>
+            )}
 
             <form onSubmit={handleCreateWebhook} className="flex flex-col sm:flex-row gap-2.5">
               <input
@@ -796,6 +866,17 @@ const isValid = crypto.timingSafeEqual(Buffer.from(computed), Buffer.from(signat
             </p>
 
             <div className="space-y-3 font-mono text-xs">
+              <div>
+                <label className="block text-slate-500 mb-1">Bearer Secret Key (from My API Keys):</label>
+                <input
+                  type="password"
+                  value={playgroundApiKey}
+                  onChange={(e) => setPlaygroundApiKey(e.target.value)}
+                  placeholder="etz_test_... or etz_live_..."
+                  className="w-full px-4 py-2 bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl"
+                />
+              </div>
+
               <div>
                 <label className="block text-slate-500 mb-1">Amount (Pesewas): 2500 = GH₵25.00</label>
                 <input
@@ -948,7 +1029,7 @@ curl_close($ch);`}</pre>
             {revealedSecret ? (
               <div className="space-y-3">
                 <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/40 rounded-2xl text-xs text-amber-800 dark:text-amber-300">
-                  Save this key now. For security, EasyTranz stores only a secure SHA-256 hash and will never display this raw key again.
+                  Save this key now. For security, EasyTranz stores only an HMAC-SHA256 cryptographic digest and will never display this raw key again.
                 </div>
                 <div className="flex items-center gap-2 p-3.5 bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl font-mono text-xs break-all">
                   <span className="flex-1 text-blue-600 dark:text-cyan-400 font-bold">{revealedSecret}</span>

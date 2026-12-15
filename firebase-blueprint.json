@@ -1,0 +1,277 @@
+{
+  "entities": {
+    "ConnectionTest": {
+      "title": "ConnectionTest",
+      "description": "Connectivity verification probe document for Firestore initialization.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Probe status indicator."
+        }
+      },
+      "required": ["status"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Authenticated EasyTranz user profile synced from Firebase Auth.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Authentication user UID.",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified email address of the user.",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name of the user.",
+          "maxLength": 150
+        },
+        "photoUrl": {
+          "type": "string",
+          "format": "uri",
+          "description": "Profile avatar URL.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of record creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "Merchant": {
+      "title": "Merchant",
+      "description": "Registered EasyTranz merchant profile with KYC verification and live processing status.",
+      "type": "object",
+      "properties": {
+        "businessId": {
+          "type": "string",
+          "description": "Unique EasyTranz merchant identifier.",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the merchant owner.",
+          "maxLength": 128
+        },
+        "companyName": {
+          "type": "string",
+          "description": "Registered company or merchant name.",
+          "maxLength": 150
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Merchant contact email.",
+          "maxLength": 200
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["pending", "verified", "rejected"],
+          "description": "Merchant KYC verification state."
+        },
+        "isLiveEnabled": {
+          "type": "boolean",
+          "description": "Whether real-money live processing is enabled."
+        },
+        "network": {
+          "type": "string",
+          "description": "Primary mobile money settlement network.",
+          "maxLength": 60
+        },
+        "city": {
+          "type": "string",
+          "description": "Merchant operating city.",
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of merchant creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "businessId",
+        "ownerId",
+        "companyName",
+        "email",
+        "verificationStatus",
+        "isLiveEnabled",
+        "createdAt"
+      ]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Payment gateway transaction record managed strictly by backend server processes.",
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "string",
+          "description": "Unique payment reference.",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "businessId": {
+          "type": "string",
+          "description": "Target merchant business ID.",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "amount": {
+          "type": "integer",
+          "description": "Amount in minor currency units (pesewas)."
+        },
+        "currency": {
+          "type": "string",
+          "description": "ISO 4217 currency code.",
+          "minLength": 3,
+          "maxLength": 3
+        },
+        "channel": {
+          "type": "string",
+          "description": "Payment channel used for checkout.",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "PROCESSING", "SUCCESSFUL", "FAILED", "REFUNDED"],
+          "description": "Authoritative transaction status."
+        },
+        "environment": {
+          "type": "string",
+          "enum": ["test", "live"],
+          "description": "Processing mode (sandbox test vs live real-money)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of transaction initialization."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest transaction state update."
+        }
+      },
+      "required": [
+        "reference",
+        "businessId",
+        "amount",
+        "currency",
+        "channel",
+        "status",
+        "environment",
+        "createdAt"
+      ]
+    },
+    "WorkspaceRecord": {
+      "title": "WorkspaceRecord",
+      "description": "Google Workspace artifact record (Docs, Drive, Gmail, Forms) synced per authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the record owner.",
+          "maxLength": 128
+        },
+        "userEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Authenticated Google user email.",
+          "maxLength": 200
+        },
+        "service": {
+          "type": "string",
+          "enum": ["docs", "drive", "gmail", "forms"],
+          "description": "Google Workspace product used."
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable document, file, email, or form title.",
+          "maxLength": 250
+        },
+        "resourceId": {
+          "type": "string",
+          "description": "Google Workspace resource identifier.",
+          "maxLength": 128
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Direct link to the Google Workspace artifact.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of record creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "userEmail",
+        "service",
+        "title",
+        "resourceId",
+        "url",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/test/connection": {
+      "schema": {
+        "$ref": "#/entities/ConnectionTest"
+      },
+      "description": "Firestore connectivity check document."
+    },
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/User"
+      },
+      "description": "User profile records keyed by Firebase Auth UID."
+    },
+    "/merchants/{merchantId}": {
+      "schema": {
+        "$ref": "#/entities/Merchant"
+      },
+      "description": "Merchant profile records."
+    },
+    "/transactions/{transactionId}": {
+      "schema": {
+        "$ref": "#/entities/Transaction"
+      },
+      "description": "Server-managed payment transaction ledger records."
+    },
+    "/workspace_records/{recordId}": {
+      "schema": {
+        "$ref": "#/entities/WorkspaceRecord"
+      },
+      "description": "User-owned Google Workspace document, Drive, Gmail, and Forms records."
+    }
+  }
+}

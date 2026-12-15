@@ -1,0 +1,173 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =====================================================
+    // GLOBAL HARDENED PRIMITIVES
+    // =====================================================
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'gokahisraelewoenam@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // =====================================================
+    // ENTITY VALIDATION BLUEPRINTS
+    // =====================================================
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 && data.uid == userId &&
+        data.email is string && data.email.size() > 0 && data.email.size() <= 200 &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 150)) &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500));
+    }
+
+    function isValidMerchant(data) {
+      return data.keys().hasAll(['businessId', 'ownerId', 'companyName', 'email', 'verificationStatus', 'isLiveEnabled', 'createdAt']) &&
+        data.keys().hasOnly(['businessId', 'ownerId', 'companyName', 'email', 'verificationStatus', 'isLiveEnabled', 'network', 'city', 'createdAt', 'updatedAt']) &&
+        isValidId(data.businessId) &&
+        data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 &&
+        data.companyName is string && data.companyName.size() > 0 && data.companyName.size() <= 150 &&
+        data.email is string && data.email.size() > 0 && data.email.size() <= 200 &&
+        data.verificationStatus in ['pending', 'verified', 'rejected'] &&
+        data.isLiveEnabled is bool &&
+        (!('network' in data) || (data.network is string && data.network.size() <= 60)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 100));
+    }
+
+    function isValidWorkspaceRecord(data) {
+      return data.keys().hasAll(['ownerId', 'userEmail', 'service', 'title', 'resourceId', 'url', 'createdAt']) &&
+        data.keys().hasOnly(['ownerId', 'userEmail', 'service', 'title', 'resourceId', 'url', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 &&
+        data.userEmail is string && data.userEmail.size() <= 200 &&
+        data['service'] in ['docs', 'drive', 'gmail', 'forms'] &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 250 &&
+        data.resourceId is string && data.resourceId.size() > 0 && data.resourceId.size() <= 128 &&
+        data.url is string && data.url.size() <= 500;
+    }
+
+    // =====================================================
+    // COLLECTION SECURITY RULES
+    // =====================================================
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Startup connectivity check
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow write: if false;
+    }
+
+    // Admin registry (managed out-of-band via Admin SDK / console only)
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isOwner(adminId);
+      allow list: if false;
+      allow write: if false;
+    }
+
+    // User profiles (PII-isolated to owner or admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isOwner(userId) &&
+        isValidUser(incoming(), userId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isSignedIn() &&
+        isValidUser(incoming(), userId) && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().uid == existing().uid &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Merchant profiles (KYC state locked against self-verification)
+    match /merchants/{merchantId} {
+      allow get: if isValidId(merchantId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(merchantId) && isSignedIn() &&
+        isValidMerchant(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().verificationStatus == 'pending' &&
+        incoming().isLiveEnabled == false &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(merchantId) && isSignedIn() &&
+        isValidMerchant(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().businessId == existing().businessId &&
+            incoming().verificationStatus == existing().verificationStatus &&
+            incoming().isLiveEnabled == existing().isLiveEnabled &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'network', 'city', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(merchantId) && isAdmin();
+    }
+
+    // Payment transactions (Authoritative server-only writes via Admin SDK)
+    match /transactions/{transactionId} {
+      allow get: if isValidId(transactionId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Google Workspace synced artifact records (strictly owner-scoped)
+    match /workspace_records/{recordId} {
+      allow get: if isValidId(recordId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(recordId) && isSignedIn() &&
+        isValidWorkspaceRecord(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(recordId) && isSignedIn() &&
+        isValidWorkspaceRecord(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().userEmail == existing().userEmail &&
+            incoming()['service'] == existing()['service'] &&
+            incoming().resourceId == existing().resourceId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'url', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(recordId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}

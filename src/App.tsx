@@ -7,32 +7,32 @@ import { DeveloperPortal } from './components/DeveloperPortal.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { BusinessRegistrationModal } from './components/BusinessRegistrationModal.tsx';
 import { PageNavigationBar } from './components/PageNavigationBar.tsx';
+import { GoogleWorkspacePanel } from './components/GoogleWorkspacePanel.tsx';
+import { testFirestoreConnection } from './lib/firebase.ts';
 import { Business, EnvironmentMode } from './types/index.ts';
 
 export default function App() {
-  const [currentView, setCurrentView] = useState<'home' | 'business' | 'developer' | 'checkout' | 'admin'>('home');
+  const [currentView, setCurrentView] = useState<'home' | 'business' | 'developer' | 'checkout' | 'admin' | 'workspace'>('home');
   const [currentBusinessId, setCurrentBusinessId] = useState<string>('ETZ-GH-8F29K7X4');
   const [environment, setEnvironment] = useState<EnvironmentMode>('test');
   const [showRegisterModal, setShowRegisterModal] = useState(false);
   const [isDark, setIsDark] = useState(false);
 
-  // Active business session state
+  // Active in-memory merchant auth state (never persisted in localStorage)
+  const [merchantToken, setMerchantToken] = useState<string | null>(null);
   const [activeBusinessSession, setActiveBusinessSession] = useState<{
     companyName: string;
     businessId: string;
     email?: string;
-  } | null>(() => {
-    try {
-      const sessionStr = localStorage.getItem('easytranz_business_session');
-      if (sessionStr) {
-        return JSON.parse(sessionStr);
-      }
-    } catch (e) {}
-    return null;
-  });
+  } | null>(null);
 
-  // Parse path or auto-redirect on initial load / website reopen
+  // Parse path or non-sensitive registration redirect on initial load
   useEffect(() => {
+    // Purge legacy insecure localStorage session objects from pre-remediation builds
+    try {
+      localStorage.removeItem('easytranz_business_session');
+    } catch {}
+
     const pathname = window.location.pathname;
     if (pathname.startsWith('/pay/')) {
       const parts = pathname.split('/');
@@ -44,37 +44,14 @@ export default function App() {
       return;
     }
 
-    // Direct redirection for businesses:
-    // If a business is logged in or has registered previously on this device,
-    // directly take them to their business portal login / account page upon reopening the website!
-    const activeSessionStr = localStorage.getItem('easytranz_business_session');
-    const hasRegistered = localStorage.getItem('easytranz_has_business_registered');
     const registeredBizStr = localStorage.getItem('easytranz_registered_business');
-
-    if (activeSessionStr) {
+    if (registeredBizStr) {
       try {
-        const parsed = JSON.parse(activeSessionStr);
+        const parsed = JSON.parse(registeredBizStr);
         if (parsed && parsed.businessId) {
           setCurrentBusinessId(parsed.businessId);
-          setActiveBusinessSession(parsed);
-          setCurrentView('business'); // Directly on account page!
-          return;
         }
-      } catch (e) {}
-    }
-
-    if (hasRegistered === 'true' || registeredBizStr) {
-      if (registeredBizStr) {
-        try {
-          const parsed = JSON.parse(registeredBizStr);
-          if (parsed && parsed.businessId) {
-            setCurrentBusinessId(parsed.businessId);
-          }
-        } catch (e) {}
-      }
-      // Directs them straight to login to their portal or account page
-      setCurrentView('business');
-      return;
+      } catch {}
     }
   }, []);
 
@@ -87,28 +64,40 @@ export default function App() {
     }
   }, [isDark]);
 
-  const handleBusinessRegistered = (business: Business) => {
+  // Verify Firestore connectivity on startup
+  useEffect(() => {
+    testFirestoreConnection();
+  }, []);
+
+  const handleBusinessRegistered = (business: Business, sessionToken?: string) => {
     setCurrentBusinessId(business.businessId);
-    const sessionObj = {
-      companyName: business.companyName,
-      businessId: business.businessId,
-      email: business.email,
-    };
-    setActiveBusinessSession(sessionObj);
-    setCurrentView('business'); // Directly directed to their account page!
+    if (sessionToken) {
+      setMerchantToken(sessionToken);
+      setActiveBusinessSession({
+        companyName: business.companyName,
+        businessId: business.businessId,
+        email: business.email,
+      });
+    }
+    setCurrentView('business');
   };
 
   const handleSelectBusiness = (bId: string) => {
     setCurrentBusinessId(bId);
-    try {
-      const sessionStr = localStorage.getItem('easytranz_business_session');
-      if (sessionStr) {
-        const parsed = JSON.parse(sessionStr);
-        if (parsed.businessId === bId) {
-          setActiveBusinessSession(parsed);
-        }
-      }
-    } catch (e) {}
+  };
+
+  const handleMerchantAuthChange = (business: Business | null, token: string | null) => {
+    setMerchantToken(token);
+    if (business && token) {
+      setCurrentBusinessId(business.businessId);
+      setActiveBusinessSession({
+        companyName: business.companyName,
+        businessId: business.businessId,
+        email: business.email,
+      });
+    } else {
+      setActiveBusinessSession(null);
+    }
   };
 
   const handleOpenCheckout = (bId?: string) => {
@@ -154,6 +143,8 @@ export default function App() {
         {currentView === 'business' && (
           <BusinessPortal
             currentBusinessId={currentBusinessId}
+            authToken={merchantToken}
+            onAuthChange={handleMerchantAuthChange}
             onSelectBusiness={handleSelectBusiness}
             onOpenCheckout={(bId) => handleOpenCheckout(bId)}
             onOpenRegisterBusiness={() => setShowRegisterModal(true)}
@@ -177,6 +168,15 @@ export default function App() {
         {currentView === 'developer' && <DeveloperPortal />}
 
         {currentView === 'admin' && <AdminDashboard />}
+
+        {currentView === 'workspace' && (
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+            <GoogleWorkspacePanel
+              businessId={currentBusinessId}
+              companyName={activeBusinessSession?.companyName}
+            />
+          </div>
+        )}
       </main>
 
       {/* Business Registration Modal */}

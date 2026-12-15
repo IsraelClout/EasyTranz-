@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { storage } from './storage.ts';
 import { WebhookDelivery } from '../types/index.ts';
+import { validateExternalUrlAsync } from './security/crypto-utils.ts';
 
 export async function dispatchWebhookEvent(
   eventType: string,
@@ -27,23 +28,45 @@ export async function dispatchWebhookEvent(
       continue;
     }
 
+    const signaturePayload = `${timestamp}.${payloadString}`;
     const signature = crypto
       .createHmac('sha256', endpoint.secret)
-      .update(payloadString)
+      .update(signaturePayload)
       .digest('hex');
 
-    // Attempt delivery asynchronously with timeout
+    // SSRF Guard: validate URL protocol, IP ranges, and DNS resolution immediately before outbound fetch
+    const ssrfCheck = await validateExternalUrlAsync(endpoint.url);
+    if (!ssrfCheck.valid) {
+      const blockedDelivery: WebhookDelivery = {
+        id: crypto.randomUUID(),
+        endpointId: endpoint.id,
+        eventId,
+        eventType,
+        payload: eventBody,
+        responseStatus: 0,
+        responseBody: `Blocked by SSRF security policy: ${ssrfCheck.reason}`,
+        attempts: 1,
+        deliveredAt: new Date().toISOString(),
+        signature,
+      };
+      storage.recordWebhookDelivery(blockedDelivery);
+      continue;
+    }
+
+    // Attempt delivery asynchronously with strict timeout & manual redirect policy (prevents open-redirect SSRF)
     try {
       const response = await fetch(endpoint.url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-easytranz-signature': signature,
+          'x-easytranz-signature': `t=${timestamp},v1=${signature}`,
+          'x-easytranz-timestamp': timestamp,
           'x-easytranz-event': eventType,
           'User-Agent': 'EasyTranz-Webhook-Engine/1.0',
         },
         body: payloadString,
-        signal: AbortSignal.timeout(4000), // 4s timeout
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
       });
 
       const responseText = await response.text().catch(() => '');
@@ -63,7 +86,6 @@ export async function dispatchWebhookEvent(
 
       storage.recordWebhookDelivery(delivery);
     } catch (err: any) {
-      // Record failed delivery
       const delivery: WebhookDelivery = {
         id: crypto.randomUUID(),
         endpointId: endpoint.id,
