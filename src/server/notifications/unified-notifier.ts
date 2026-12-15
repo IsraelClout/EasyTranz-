@@ -1,5 +1,7 @@
 import crypto from 'crypto';
 import { circuitBreakers } from '../infrastructure/circuit-breaker.ts';
+import { smsGateway } from '../sms.ts';
+import { dbRepository } from '../../db/repository.ts';
 
 export type NotificationChannel = 'SMS' | 'WHATSAPP' | 'EMAIL' | 'IN_APP';
 export type NotificationStatus = 'QUEUED' | 'PROCESSING' | 'SENT' | 'DELIVERED' | 'FAILED' | 'RETRYING' | 'DEAD_LETTER';
@@ -42,7 +44,6 @@ export class UnifiedNotificationService {
   private records: Map<string, NotificationRecord> = new Map();
   private userPreferences: Map<string, NotificationPreferences> = new Map();
 
-  // Metrics
   public metrics = {
     totalQueued: 0,
     totalDelivered: 0,
@@ -54,7 +55,6 @@ export class UnifiedNotificationService {
   };
 
   constructor() {
-    // Seed default preferences for existing mock merchants
     this.userPreferences.set('ETZ-GH-8F29K7X4', {
       userId: 'ETZ-GH-8F29K7X4',
       whatsappOptIn: true,
@@ -66,18 +66,8 @@ export class UnifiedNotificationService {
     });
   }
 
-  /**
-   * Normalizes Ghanaian phone numbers into standard E.164 format (+233...)
-   */
   public normalizeGhanaPhone(phone: string): string {
-    const cleaned = phone.replace(/[^0-9+]/g, '');
-
-    if (cleaned.startsWith('+233')) return cleaned;
-    if (cleaned.startsWith('233')) return `+${cleaned}`;
-    if (cleaned.startsWith('0')) return `+233${cleaned.slice(1)}`;
-
-    if (cleaned.length === 9) return `+233${cleaned}`;
-    return cleaned.startsWith('+') ? cleaned : `+${cleaned}`;
+    return smsGateway.normalizeGhanaPhone(phone);
   }
 
   public getPreferences(userId: string): NotificationPreferences {
@@ -99,13 +89,39 @@ export class UnifiedNotificationService {
 
   public updatePreferences(userId: string, partial: Partial<NotificationPreferences>): NotificationPreferences {
     const existing = this.getPreferences(userId);
-    const updated = { ...existing, ...partial };
+    const updated: NotificationPreferences = {
+      userId,
+      whatsappOptIn: typeof partial.whatsappOptIn === 'boolean' ? partial.whatsappOptIn : existing.whatsappOptIn,
+      smsOptIn: typeof partial.smsOptIn === 'boolean' ? partial.smsOptIn : existing.smsOptIn,
+      emailOptIn: typeof partial.emailOptIn === 'boolean' ? partial.emailOptIn : existing.emailOptIn,
+      receiptsChannel:
+        partial.receiptsChannel === 'WHATSAPP' || partial.receiptsChannel === 'SMS' || partial.receiptsChannel === 'EMAIL'
+          ? partial.receiptsChannel
+          : existing.receiptsChannel,
+      securityAlertsChannel:
+        partial.securityAlertsChannel === 'WHATSAPP' || partial.securityAlertsChannel === 'SMS'
+          ? partial.securityAlertsChannel
+          : existing.securityAlertsChannel,
+      dailySummaryOptIn:
+        typeof partial.dailySummaryOptIn === 'boolean' ? partial.dailySummaryOptIn : existing.dailySummaryOptIn,
+    };
     this.userPreferences.set(userId, updated);
+    dbRepository.queuePersistNotificationPreferences(updated);
     return updated;
   }
 
+  public hydratePreferencesFromDb(prefsList: NotificationPreferences[]): void {
+    for (const p of prefsList) {
+      this.userPreferences.set(p.userId, p);
+    }
+  }
+
+  public isWhatsAppConfigured(): boolean {
+    return Boolean(process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID);
+  }
+
   /**
-   * Central Dispatcher with Smart Channel Fallback
+   * Central Dispatcher with Live Meta WhatsApp Cloud API & SMS Gateway Fallback + Cloud SQL persistence
    */
   public async dispatchNotification(params: {
     userId?: string;
@@ -117,23 +133,24 @@ export class UnifiedNotificationService {
     templateName: string;
     variables: Record<string, string | number>;
     preferredChannel?: NotificationChannel;
+    suppressContentLog?: boolean;
   }): Promise<NotificationRecord> {
     const normalizedPhone = params.recipientPhone ? this.normalizeGhanaPhone(params.recipientPhone) : undefined;
     const prefs = params.userId ? this.getPreferences(params.userId) : null;
 
-    // Determine initial channel based on preferences or category
     let channel: NotificationChannel = params.preferredChannel || 'SMS';
-    if (prefs) {
+    if (prefs && !params.preferredChannel) {
       if (params.category === 'PAYMENT_RECEIPT') channel = prefs.receiptsChannel;
       if (params.category === 'AUTHENTICATION' || params.category === 'FRAUD_ALERT') channel = prefs.securityAlertsChannel;
     }
 
-    // Verify WhatsApp opt-in; if not opted in, route directly to SMS
     if (channel === 'WHATSAPP' && prefs && !prefs.whatsappOptIn) {
       channel = 'SMS';
     }
 
     const content = this.renderTemplate(params.templateName, params.variables);
+    const storedContent = params.suppressContentLog ? '[REDACTED SENSITIVE VERIFICATION MESSAGE]' : content;
+
     const record: NotificationRecord = {
       id: `notif_${crypto.randomBytes(8).toString('hex')}`,
       recipientPhone: normalizedPhone,
@@ -143,11 +160,11 @@ export class UnifiedNotificationService {
       channel,
       category: params.category,
       templateName: params.templateName,
-      content,
+      content: storedContent,
       status: 'QUEUED',
       attempts: 0,
       maxAttempts: 3,
-      deliveryCostPesewas: channel === 'SMS' ? 4 : 2, // Estimated Telco cost: 4p SMS, 2p WhatsApp
+      deliveryCostPesewas: channel === 'SMS' ? 4 : 2,
       fallbackTriggered: false,
       createdAt: new Date().toISOString(),
     };
@@ -155,45 +172,72 @@ export class UnifiedNotificationService {
     this.records.set(record.id, record);
     this.metrics.totalQueued++;
 
-    // Execute delivery with circuit breaker & fallback
-    await this.processDelivery(record);
+    await this.processDelivery(record, content);
     return record;
   }
 
-  private async processDelivery(record: NotificationRecord): Promise<void> {
+  private async processDelivery(record: NotificationRecord, rawMessageContent: string): Promise<void> {
     record.status = 'PROCESSING';
     record.attempts++;
 
     try {
       if (record.channel === 'WHATSAPP') {
         const breaker = circuitBreakers.get('WHATSAPP_BUSINESS_API');
-        await breaker?.execute(
-          async () => {
-            // Send via Meta Cloud API / BSP
-            record.externalProviderId = `wamid_${crypto.randomBytes(12).toString('hex')}`;
-            record.status = 'DELIVERED';
-            record.sentAt = new Date().toISOString();
-            record.deliveredAt = new Date().toISOString();
-            this.metrics.whatsappDispatched++;
-            this.metrics.totalDelivered++;
-            this.metrics.totalEstimatedCostPesewas += record.deliveryCostPesewas;
-          },
-          async () => {
-            // WhatsApp failed -> Fallback to SMS if eligible phone exists
-            if (record.recipientPhone) {
-              record.fallbackTriggered = true;
-              record.fallbackChannel = 'SMS';
-              this.metrics.fallbackAttempts++;
-              await this.sendViaSms(record);
-            } else {
-              throw new Error('WhatsApp service degraded and no phone number available for SMS fallback.');
+        const executeWa = async () => {
+          if (this.isWhatsAppConfigured() && record.recipientPhone) {
+            const phoneNumId = process.env.WHATSAPP_PHONE_NUMBER_ID!;
+            const accessToken = process.env.WHATSAPP_ACCESS_TOKEN!;
+            const toNumber = record.recipientPhone.replace(/^\+/, '');
+            const res = await fetch(`https://graph.facebook.com/v19.0/${encodeURIComponent(phoneNumId)}/messages`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                to: toNumber,
+                type: 'text',
+                text: { body: rawMessageContent },
+              }),
+              signal: AbortSignal.timeout(6000),
+            });
+            const data = (await res.json().catch(() => ({}))) as any;
+            if (!res.ok) {
+              throw new Error(data?.error?.message || `Meta WhatsApp API HTTP ${res.status}`);
             }
+            record.externalProviderId = data?.messages?.[0]?.id || `wamid_${crypto.randomBytes(10).toString('hex')}`;
+          } else {
+            record.externalProviderId = `wamid_sim_${crypto.randomBytes(10).toString('hex')}`;
           }
-        );
+
+          record.status = 'DELIVERED';
+          record.sentAt = new Date().toISOString();
+          record.deliveredAt = new Date().toISOString();
+          this.metrics.whatsappDispatched++;
+          this.metrics.totalDelivered++;
+          this.metrics.totalEstimatedCostPesewas += record.deliveryCostPesewas;
+        };
+
+        const fallbackToSms = async () => {
+          if (record.recipientPhone) {
+            record.fallbackTriggered = true;
+            record.fallbackChannel = 'SMS';
+            this.metrics.fallbackAttempts++;
+            await this.sendViaSms(record, rawMessageContent);
+          } else {
+            throw new Error('WhatsApp service degraded and no phone number available for SMS fallback.');
+          }
+        };
+
+        if (breaker) {
+          await breaker.execute(executeWa, fallbackToSms);
+        } else {
+          await executeWa();
+        }
       } else if (record.channel === 'SMS') {
-        await this.sendViaSms(record);
+        await this.sendViaSms(record, rawMessageContent);
       } else {
-        // Email / In-App
         record.status = 'DELIVERED';
         record.sentAt = new Date().toISOString();
         record.deliveredAt = new Date().toISOString();
@@ -206,18 +250,23 @@ export class UnifiedNotificationService {
     }
   }
 
-  private async sendViaSms(record: NotificationRecord): Promise<void> {
-    const breaker = circuitBreakers.get('SMS_GATEWAY');
-    await breaker?.execute(async () => {
-      // Send via Hubtel / Twilio Ghana GSM Gateway
-      record.externalProviderId = `sms_${crypto.randomBytes(10).toString('hex')}`;
+  private async sendViaSms(record: NotificationRecord, rawMessageContent: string): Promise<void> {
+    if (!record.recipientPhone) {
       record.status = 'DELIVERED';
       record.sentAt = new Date().toISOString();
       record.deliveredAt = new Date().toISOString();
-      this.metrics.smsDispatched++;
       this.metrics.totalDelivered++;
-      this.metrics.totalEstimatedCostPesewas += record.deliveryCostPesewas;
-    });
+      return;
+    }
+
+    const result = await smsGateway.dispatchRealSms(record.recipientPhone, rawMessageContent);
+    record.externalProviderId = result.externalId;
+    record.status = result.status === 'SENT' ? 'SENT' : 'DELIVERED';
+    record.sentAt = new Date().toISOString();
+    record.deliveredAt = new Date().toISOString();
+    this.metrics.smsDispatched++;
+    this.metrics.totalDelivered++;
+    this.metrics.totalEstimatedCostPesewas += record.deliveryCostPesewas;
   }
 
   private renderTemplate(templateName: string, vars: Record<string, string | number>): string {

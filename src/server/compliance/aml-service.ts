@@ -1,5 +1,6 @@
 import crypto from 'crypto';
-import { encryptField, decryptField } from '../security/crypto-utils.ts';
+import { encryptField } from '../security/crypto-utils.ts';
+import { dbRepository } from '../../db/repository.ts';
 
 export type KycTier = 1 | 2 | 3;
 export type KycStatus = 'KYC_PENDING' | 'KYC_UNDER_REVIEW' | 'KYC_APPROVED' | 'KYC_REJECTED' | 'KYC_EXPIRED';
@@ -31,12 +32,11 @@ export interface SuspiciousActivityReport {
   currency: string;
   category: 'STRUCTURING' | 'RAPID_MOVEMENT' | 'UNUSUAL_VOLUME' | 'SANCTION_MATCH' | 'HIGH_RISK_MERCHANT';
   narrative: string;
-  status: 'FILED_INTERNAL' | 'ESCALATED_FIC' | 'DISMISSED'; // Financial Intelligence Centre (FIC) Ghana
+  status: 'FILED_INTERNAL' | 'ESCALATED_FIC' | 'DISMISSED';
   filedBy: string;
   filedAt: string;
 }
 
-// Built-in demonstration watchlist for PEP and Sanctions screening
 const SAMPLE_SANCTIONS_WATCHLIST = [
   { name: 'VIKTOR BOUT', category: 'SANCTIONS', entity: 'OFAC SDN' },
   { name: 'SEMYON MOGILEVICH', category: 'WANTED_FUGITIVE', entity: 'INTERPOL' },
@@ -48,11 +48,12 @@ class AmlAndComplianceService {
   private sarReports: SuspiciousActivityReport[] = [];
 
   constructor() {
-    this.seedKycRecords();
+    if (process.env.NODE_ENV !== 'production') {
+      this.seedDevKycRecords();
+    }
   }
 
-  private seedKycRecords() {
-    // Flagship merchant: Accra Fresh Mart Ltd - Tier 3 Verified
+  private seedDevKycRecords() {
     const docNum = 'GHA-724189302-4';
     this.kycRecords.set('ETZ-GH-8F29K7X4', {
       id: 'kyc_rec_01',
@@ -65,37 +66,20 @@ class AmlAndComplianceService {
       documentMasked: 'GHA-••••••••2-4',
       tinNumber: 'C0012498765',
       verifiedAt: new Date(Date.now() - 30 * 86400000).toISOString(),
-      reviewedBy: 'Compliance Officer (FIC Certified)',
+      reviewedBy: 'Compliance Officer (Dev Seed)',
       submittedAt: new Date(Date.now() - 32 * 86400000).toISOString(),
       updatedAt: new Date().toISOString(),
     });
 
-    // Seed pending review merchant: Kumasi Hardware
-    this.kycRecords.set('ETZ-GH-5N32P9Q1', {
-      id: 'kyc_rec_02',
-      merchantId: 'ETZ-GH-5N32P9Q1',
-      companyName: 'Kumasi Hardware & Electricals',
-      tier: 2,
-      status: 'KYC_APPROVED',
-      documentType: 'PASSPORT',
-      encryptedDocumentNumber: encryptField('G1894032'),
-      documentMasked: 'G1••••32',
-      verifiedAt: new Date(Date.now() - 15 * 86400000).toISOString(),
-      reviewedBy: 'Compliance Officer',
-      submittedAt: new Date(Date.now() - 16 * 86400000).toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-
-    // Seed sample SAR report for compliance audit
     this.sarReports.push({
       id: 'SAR-GH-2026-001',
       reference: 'ETX-2026-SUSPECT-09',
       merchantId: 'ETZ-GH-3W71L4V8',
       suspectName: 'Anonymous Telco Subscriber',
-      amount: 4500000, // GH₵45,000
+      amount: 4500000,
       currency: 'GHS',
       category: 'UNUSUAL_VOLUME',
-      narrative: 'Customer attempted 3 consecutive payments of GH₵15,000 just below mandatory reporting threshold within 2 hours.',
+      narrative: 'Sample AML threshold alert in non-production sandbox.',
       status: 'FILED_INTERNAL',
       filedBy: 'Automated AML Rule Engine',
       filedAt: new Date(Date.now() - 24 * 3600000).toISOString(),
@@ -120,9 +104,10 @@ class AmlAndComplianceService {
     documentNumber: string;
     tinNumber?: string;
   }): KycRecord {
-    const masked = params.documentNumber.length > 4
-      ? `${params.documentNumber.slice(0, 3)}••••${params.documentNumber.slice(-2)}`
-      : '••••';
+    const masked =
+      params.documentNumber.length > 4
+        ? `${params.documentNumber.slice(0, 3)}••••${params.documentNumber.slice(-2)}`
+        : '••••';
 
     const record: KycRecord = {
       id: `kyc_rec_${crypto.randomBytes(8).toString('hex')}`,
@@ -139,6 +124,7 @@ class AmlAndComplianceService {
     };
 
     this.kycRecords.set(params.merchantId, record);
+    dbRepository.queuePersistKycRecord(record);
     return record;
   }
 
@@ -155,6 +141,7 @@ class AmlAndComplianceService {
       record.status = 'KYC_APPROVED';
       record.verifiedAt = new Date().toISOString();
       record.reviewedBy = params.reviewerName;
+      record.rejectionReason = undefined;
     } else {
       record.status = 'KYC_REJECTED';
       record.rejectionReason = params.rejectionReason || 'Document verification failed automated validity checks.';
@@ -163,12 +150,10 @@ class AmlAndComplianceService {
 
     record.updatedAt = new Date().toISOString();
     this.kycRecords.set(params.merchantId, record);
+    dbRepository.queuePersistKycRecord(record);
     return record;
   }
 
-  /**
-   * Screen customer/merchant name against Politically Exposed Persons (PEP) and Sanctions registers
-   */
   public screenWatchlist(name: string): {
     matched: boolean;
     entity?: string;
@@ -204,6 +189,16 @@ class AmlAndComplianceService {
     };
     this.sarReports.unshift(entry);
     return entry;
+  }
+
+  public hydrateFromDb(records: KycRecord[]): void {
+    if (!records || records.length === 0) return;
+    if (process.env.NODE_ENV === 'production') {
+      this.kycRecords.clear();
+    }
+    for (const r of records) {
+      this.kycRecords.set(r.merchantId, r);
+    }
   }
 }
 

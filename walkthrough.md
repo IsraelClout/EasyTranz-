@@ -1,129 +1,56 @@
+# EasyTranz Security Audit Remediation & Hardening Walkthrough
+
 # Security Summary
 
-**Reviewed Files**: 23
-**Issues Resolved**: 16
-
-### Issues Resolved
-| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
-|---|---|---|---|---|---|---|
-| Hardcoded Portal Credentials & Backdoor OTPs | `src/server/storage.ts`, `src/server/security/mfa-service.ts`, `src/components/BusinessPortal.tsx`, `src/components/DeveloperPortal.tsx`, `src/components/AdminDashboard.tsx` | `src/server/storage.ts:985`, `src/server/security/mfa-service.ts:144` | Pre-seeded merchant, developer, and admin accounts shared hardcoded passwords, a static `123456` OTP bypass existed in test mode, and portal UIs embedded one-click demo credential autofill buttons. | Critical | Fixed | Replaced all hardcoded credentials with CSPRNG-salted Scrypt password hashes, implemented atomic first-run admin credential claim (`/api/admin/bootstrap`), removed all static OTP bypasses, hashed OTPs/backup codes, and removed demo password autofill buttons from the frontend. |
-| Missing Backend Authentication & Cross-Tenant Isolation | `server.ts`, `src/server/security/session-manager.ts` | `server.ts:168`, `server.ts:207`, `src/server/security/session-manager.ts:97` | Privileged admin, merchant, ledger, compliance, fraud, and developer endpoints did not enforce session tokens or tenant ownership checks, allowing unauthenticated reads and cross-merchant manipulation. | Critical | Fixed | Implemented server-side opaque Bearer sessions (`requirePortalSession`), hashed session tokens in memory, added strict role gates and `isOwnerOrAdmin` checks across all merchant/developer/admin endpoints, and bound developer API keys to `linkedBusinessId`. |
-| Fail-Open Paystack Webhook Signature Validation | `src/server/paystack.ts`, `server.ts` | `src/server/paystack.ts:197`, `server.ts:1740` | Webhook requests without a valid HMAC signature or without a configured webhook secret could be processed in test/non-production mode and lacked replay/amount checks. | Critical | Fixed | Made `verifyWebhookSignature` strictly fail-closed across all environments, enforced HTTP `401` rejection on invalid/missing signatures, added event replay deduplication, and enforced amount/currency equality checks before settling transactions. |
-| Hardcoded Master Encryption Key & Fail-Open Decryption | `src/server/security/crypto-utils.ts` | `src/server/security/crypto-utils.ts:9`, `src/server/security/crypto-utils.ts:53` | AES-256-GCM used a hardcoded fallback key and swallowed decryption errors, silently returning corrupted strings when authentication tags were tampered with. | Critical | Fixed | Required `FIELD_ENCRYPTION_KEY` and `API_KEY_PEPPER` in production (ephemeral CSPRNG keys in local dev only) and made `decryptField` fail-closed by throwing on malformed payloads or invalid GCM authentication tags. |
-| API Keys Stored & Logged in Plaintext | `src/server/storage.ts`, `src/server/security/crypto-utils.ts` | `src/server/storage.ts:917`, `src/server/security/crypto-utils.ts:87` | Secret API keys were stored directly with plain prefix lookups and returned repeatedly in list responses. | High | Fixed | Hashed secret keys using keyed HMAC-SHA256 (`API_KEY_PEPPER`), returned raw secret keys only once upon creation, stripped hashes from DTOs, and enforced API key scopes and IP whitelists on `/v1/*`. |
-| Unvalidated Webhook Targets (SSRF Risk) | `src/server/webhooks.ts`, `src/server/security/crypto-utils.ts`, `server.ts` | `src/server/webhooks.ts:38`, `src/server/security/crypto-utils.ts:340` | Developer-supplied webhook URLs could point to internal services, loopback addresses, or cloud instance metadata IPs without validation. | High | Fixed | Added syntactic and async DNS-resolving SSRF filters rejecting loopback, private CIDRs, link-local metadata IPs (`169.254.169.254`), embedded credentials, and HTTP redirects (`redirect: 'manual'`), plus timestamped webhook signatures. |
-| Unrestricted Payment State Transitions & Idempotency Conflicts | `src/server/storage.ts`, `server.ts` | `src/server/storage.ts:45`, `src/server/storage.ts:628`, `server.ts:340` | Terminal transactions could be overwritten or double-credited, idempotency keys did not bind to amount/channel, and duplicate refunds could be issued. | High | Fixed | Enforced a finite state machine (`ALLOWED_TX_TRANSITIONS`), hashed idempotency parameters returning `409 Conflict` on mismatched reuse, added duplicate refund guards, and enforced positive integer payout bounds. |
-| Sensitive PII & Hashes Exposed in Public APIs | `src/server/storage.ts`, `server.ts` | `server.ts:283` | Checkout lookup and portal endpoints returned full internal records including `passwordHash`, settlement MoMo numbers, and `qrToken`. | High | Fixed | Added dedicated DTO sanitizers (`toPublicCheckoutInfo`, `toPublicTransactionReceipt`, `toSafeBusiness`, `toSafeDeveloper`, `toSafeApiKey`, `toSafeWebhook`) across all responses. |
-| Client-Side Persistent Auth Tokens (`localStorage` / `sessionStorage`) | `src/App.tsx`, `src/components/BusinessPortal.tsx`, `src/components/BusinessRegistrationModal.tsx`, `src/components/DeveloperPortal.tsx`, `src/components/AdminDashboard.tsx` | `src/App.tsx:22` | Portal user records and session tokens were persisted in browser `localStorage`/`sessionStorage`, increasing exposure on shared browsers or XSS. | Medium | Fixed | Migrated session state exclusively to in-memory React state, cleared legacy `easytranz_business_session` entries on load, and added `POST /api/auth/logout` revocation. |
-| Email Header CRLF & HTML Injection in Gmail Receipts | `src/lib/google-workspace.ts` | `src/lib/google-workspace.ts:185`, `src/lib/google-workspace.ts:199` | Receipt email headers (`To`, `Subject`) and HTML templates interpolated merchant names, amounts, and references directly into RFC 2822 messages. | Medium | Fixed | Added `stripHeaderCrlf` on header values and `escapeHtml` encoding on all dynamic HTML template fields. |
-| Unsafe Redirect URL Sink in Checkout | `src/components/CustomerCheckout.tsx`, `src/lib/google-workspace.ts` | `src/components/CustomerCheckout.tsx:179`, `src/lib/google-workspace.ts:358` | Payment authorization URLs and Google Form responder URLs were assigned directly to anchor links without scheme checks. | Medium | Fixed | Enforced strict `https://` or relative single-slash `/` validation before storing or rendering navigation URLs. |
-| Separation of Duties Disabled Outside Production | `src/server/security/dual-authorization.ts` | `src/server/security/dual-authorization.ts:101` | High-value dual-authorization approvals allowed an admin to approve their own request whenever `NODE_ENV !== 'production'`. | Medium | Fixed | Removed the environment condition so initiator self-approval is blocked unconditionally. |
-| Permissive CORS, Missing CSP & Security Headers | `server.ts` | `server.ts:32`, `server.ts:91` | Wildcard CORS allowed arbitrary cross-origin API access and strict security headers (`Content-Security-Policy`, `X-Frame-Options`, `Cache-Control: no-store`) were absent. | Medium | Fixed | Configured strict origin checking for `/api/*`, disabled `X-Powered-By`, added `trust proxy`, 512KB payload limits, CSP (`object-src 'none'`, `frame-ancestors 'self'`), HSTS, `X-Frame-Options: SAMEORIGIN`, and `no-store` caching on API responses. |
-| Rate Limiting Policy Key Mismatch | `server.ts`, `src/server/security/distributed-rate-limiter.ts` | `server.ts:127`, `src/server/security/distributed-rate-limiter.ts:154` | Middleware invoked policy names (`WEBHOOK_DELIVERY`, `AUTH_ATTEMPTS`, `CHECKOUT_INIT`, `API_MERCHANT`) that did not exist in the rate limiter policy map, causing socket closure on `POST` routes. | High | Fixed | Defined all matching rate-limiter policies in `DistributedRateLimiter`, added a safe default fallback policy, and wrapped async middleware calls in `try/catch` forwarding errors to Express. |
-| Unpredictable Randomness Replaced Across Payment & OTP Flows | `src/server/storage.ts`, `src/server/paystack.ts`, `src/server/sms.ts`, `src/server/security/mfa-service.ts` | `src/server/security/mfa-service.ts:149` | `Math.random()` was used to generate receipt numbers, simulated provider references, and MFA codes. | Low | Fixed | Replaced `Math.random()` in security-sensitive and payment reference generators with Node `crypto.randomInt()` / `crypto.randomBytes()`. |
-| Transitive Development Package Advisory | `package.json`, `bun.lock` | `package.json` | `bun audit` reported one moderate advisory on transitive dev-tooling `esbuild@0.18.20` inside `drizzle-kit` (development build dependency, not shipped in production browser bundle). | Low | Needs Follow-Up | Documented in audit review; upgrading `drizzle-kit` when compatible with schema tooling can resolve this dev-only advisory. |
-
-### Safeguards Verified
-| Area | File | How It's Protected |
-|---|---|---|
-| Environment Secrets & Keys | `.env.example`, `src/server/security/crypto-utils.ts` | Encryption keys (`FIELD_ENCRYPTION_KEY`), API key peppers (`API_KEY_PEPPER`), `ADMIN_PASSCODE`, and `PAYSTACK_*` live strictly on the server and are never exposed to client code. |
-| Access Control & Tenant Isolation | `server.ts`, `src/server/security/session-manager.ts` | Bearer session validation, step-up MFA challenge enforcement, role separation (`merchant`, `developer`, `admin`), and tenant ownership checks guard every private API route. |
-| Double-Entry Financial Integrity | `src/server/ledger/ledger.ts`, `src/server/storage.ts` | Atomic balance adjustments, finite state machine transition locks, SHA-256 hash-chained ledger entries, and double-entry debits/credits balance invariants protect financial records. |
+EasyTranz has been remediated across all **17 security audit findings (`F-01` through `F-17`)**, covering real-money (`live`) vs. sandbox (`test`) ledger and wallet isolation, PostgreSQL row-level concurrency locking (`SELECT ... FOR UPDATE`), cryptographic admin bootstrap tokens and multi-role RBAC with mandatory MFA onboarding, fail-closed Paystack webhook HMAC-SHA512 verification with durable replay deduplication, hardened SSRF egress protection with DNS-pinned HTTP resolution, strict browser CSP/CORS origin validation, least-privilege Google Workspace OAuth scopes with Firebase token revocation, strict Firestore `/admins/{uid}` authorization rules, TLS-hardened Nginx/Docker/Compose infrastructure, and updated Merchant/Developer/Admin/Checkout portal UIs.
 
 ---
 
 ## PoC Verification
 
-### Unauthenticated Admin & Portal Access Blocked
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Missing Sign-In & Role Check |
-| Impact | Critical |
-| Affected File | `server.ts:168`, `server.ts:1330` |
-| Test Scenario | `GET /api/admin/stats`, `GET /api/businesses`, `GET /api/compliance/kyc-records`, `GET /api/ledger/trial-balance`, and `GET /api/developer/dev_01/keys` without an `Authorization: Bearer` header |
+All verification checks were executed against the compiled TypeScript codebase, live Express/Vite server on port 3000, Cloud SQL PostgreSQL (`europe-west1`), and Firebase Firestore security rules:
 
-#### How It Was Fixed
-Added `requirePortalSession` middleware validating opaque SHA-256-hashed session tokens and role permissions (`admin`, `merchant`, `developer`) before invoking route handlers.
+1. **Automated Security & Live HTTP E2E Suite (`npm test`)** — **PASSED (`8/8` E2E checks + `19/19` security unit checks)**
+   - Embedded security suite (`runSecurityTestSuite()`): `19/19 PASSED` (`SEC-TEST-01` through `SEC-TEST-19`) in ~515 ms.
+   - Cloud SQL PostgreSQL Repository Hydration (`dbRepository.loadAllState()`): `PASS`.
+   - Health, Readiness & Live Gateway Capabilities (`/healthz` -> `200`, `/readyz` -> `200` with `databaseOk: true`, `trialBalanced: true`, `/api/gateway/status` -> `200`): `PASS`.
+   - Unauthenticated Protected Routes Blocked (`/api/businesses` -> `401`, `/api/business/:id/kyc` -> `401`): `PASS`.
+   - Checkout Initialize -> Process -> Masked Public Receipt (phone masked, zero sensitive PII leaked): `PASS`.
+   - Developer Lifecycle, SSRF Block (`http://169.254.169.254/...` -> `400`), `/v1/checkout` Idempotency Conflict (`409`), Password Reset OTP Non-Disclosure, Cross-Tenant Denial (`403`), and Unverified Live Checkout Block (`403`): `PASS`.
+   - Strict CSP Header (`script-src` without `'unsafe-inline'`), Untrusted `Origin: https://evil.example` Rejection (`403`), and `X-Forwarded-Host` Spoof Immunity (no CORS reflection): `PASS`.
+   - Admin Bootstrap Token Enforcement (`/api/admin/bootstrap` without valid token -> `403`) & Paystack Webhook Signature Rejections (missing/forged `x-paystack-signature` -> `401`): `PASS`.
 
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Unauthenticated `GET` arrives at `/api/admin/stats` (and sibling protected routes) | Enters `requirePortalSession(['admin'])` |
-| 2 | `server.ts:170-175` checks `req.headers.authorization` for `Bearer <token>` | Header missing |
-| 3 | Handler immediately short-circuits before storage/ledger access | **HTTP 401 `Authentication Required`** |
+2. **Firestore Security Rules Validation & Deployment (`npx eslint firestore.rules` & `fax.DeployRules`)** — **PASSED (0 errors, 0 warnings; deployed cleanly)**
+   - Verified zero hardcoded emails in `firestore.rules` (`isAdmin()` strictly validates `/databases/$(database)/documents/admins/$(request.auth.uid)`).
 
-#### Conclusion
-**Fix Verified** - Live HTTP verification against `http://localhost:3000` confirmed `HTTP 401` responses across all unauthenticated admin, merchant, developer, ledger, and compliance endpoints.
+3. **Dependency Vulnerability Audit (`bun audit`)** — **PASSED (`No vulnerabilities found (checked 531 packages)`)**
+   - Upgraded `tsx` to `^4.23.15` and enforced `esbuild@^0.25.12` override in `package.json`.
 
----
+4. **Cloud SQL Schema & Index Verification (`cloudsql.UpdateSchema` + `cloudsql.ExecuteSql`)** — **PASSED**
+   - Confirmed split `test_*` / `live_*` merchant columns, `admin_bootstrap_tokens`, `mfa_challenges`, `webhook_replay_events`, and PostgreSQL `UNIQUE INDEX` constraints `tx_business_idempotency_idx` and `tx_provider_ref_idx` exist on `public.transactions`.
 
-### Webhook SSRF Blocking
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Server-Side Request Forgery (SSRF) |
-| Impact | High |
-| Affected File | `server.ts`, `src/server/security/crypto-utils.ts:340`, `src/server/webhooks.ts:38` |
-| Test Scenario | Authenticated developer submits `POST /api/developer/:id/webhooks` with `"url": "http://169.254.169.254/latest/meta-data/"` |
-
-#### How It Was Fixed
-Webhook registration and outbound delivery validate URL syntax and resolve hostnames via DNS (`validateExternalUrlAsync`), rejecting loopback, private CIDRs, link-local metadata endpoints (`169.254.169.254`), and embedded credentials, while blocking automatic HTTP redirects.
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Registered test developer receives valid Bearer token and calls `POST /api/developer/:id/webhooks` with `http://169.254.169.254/latest/meta-data/` | Passes auth & ownership check |
-| 2 | `validateExternalUrlAsync` calls `validateWebhookUrlSyntax` and `isPrivateOrReservedIp('169.254.169.254')` (`crypto-utils.ts:287`) | Link-local `169.254.0.0/16` matched |
-| 3 | Request rejected prior to saving endpoint or making outbound HTTP requests | **HTTP 400 `Invalid Webhook URL`** |
-
-#### Conclusion
-**Fix Verified** - Live HTTP test and unit test `SEC-TEST-11` verified that cloud metadata, localhost, loopback, private IP ranges, and `file://` URLs are rejected before storage or outbound fetch.
+5. **TypeScript Build & Linter (`compile_applet` & `lint_applet`)** — **PASSED**
 
 ---
 
-### Fail-Closed Payment Provider Webhook Signature
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Forged Webhook Payment Confirmation |
-| Impact | Critical |
-| Affected File | `server.ts:1740`, `src/server/paystack.ts:197` |
-| Test Scenario | `POST /api/paystack/webhook` with missing `x-paystack-signature` and forged signature `"deadbeef"` |
+## Complete 17-Finding Remediation Checklist (`F-01` – `F-17`)
 
-#### How It Was Fixed
-`verifyWebhookSignature` strictly returns `false` whenever `webhookSecret` or the signature header is missing or does not match a constant-time HMAC-SHA512 digest, returning `HTTP 401`.
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | `POST /api/paystack/webhook` passes rate limiting (`WEBHOOK_DELIVERY`) and reaches `server.ts:1732` | Reads `x-paystack-signature` and raw request buffer |
-| 2 | `paymentGateway.verifyWebhookSignature(rawBody, signature)` (`src/server/paystack.ts:198`) checks secret and HMAC-SHA512 | Missing/forged signature returns `false` |
-| 3 | Handler returns immediately without touching transaction state or balances | **HTTP 401 `Invalid or missing webhook signature`** |
-
-#### Conclusion
-**Fix Verified** - Both missing and forged webhook signatures returned `HTTP 401` on the live server and passed unit test `SEC-TEST-12`.
-
----
-
-### Cross-Tenant API Key Abuse & Idempotency Tampering
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Broken Tenant Isolation & Payment Parameter Mismatch |
-| Impact | High |
-| Affected File | `server.ts:340`, `server.ts:1040`, `src/server/storage.ts:628` |
-| Test Scenario | (1) Reusing an `Idempotency-Key` with a higher `amount` on `/api/checkout/initialize`; (2) Calling `POST /v1/checkout` with another merchant's `business_id` |
-
-#### How It Was Fixed
-Idempotency keys are bound to a SHA-256 digest of `{businessId, amount, currency, channel, environment}` (returning `409` on mismatch), and `/v1/*` API keys bind to the developer's `linkedBusinessId`, returning `403` on cross-merchant targeting.
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Repeated `Idempotency-Key` with `amount: 999900` hits `storage.createTransaction` | Compares payload digest against `existing.idempotencyHash` |
-| 2 | Digest differs -> throws `IdempotencyConflictError`; `/v1/checkout` detects `requestedBiz !== apiKeyMerchant` | Caught by endpoint guard |
-| 3 | Both forged operations are blocked cleanly | **HTTP 409 Conflict** & **HTTP 403 Forbidden** |
-
-#### Conclusion
-**Fix Verified** - Verified over live HTTP requests (`409` and `403`) and in automated test `SEC-TEST-13` (alongside all 14/14 passing security suite checks).
+| Finding | Severity | Affected Files & Locations | Root Cause | Implemented Correction | Automated Test(s) | Verification Evidence |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **F-01** | **CRITICAL** | `/src/types/index.ts`, `/src/db/schema.ts`, `/src/db/repository.ts`, `/src/server/storage.ts`, `/src/server/ledger/ledger.ts`, `/server.ts`, `/src/components/BusinessPortal.tsx`, `/src/components/AdminDashboard.tsx` | Test/sandbox transactions credited shared merchant `availableBalance` and could fund real-money settlements or mix in shared ledger balances. | Split `testAvailableBalance`/`testPendingBalance`/`testTotalVolume` and `liveAvailableBalance`/`livePendingBalance`/`liveTotalVolume` in schema, API, ledger (`environment: 'test' | 'live'`), and UIs; settlements exclusively debit `liveAvailableBalance` and reject `environment === 'test'`; `live` transactions never use simulator provider. | `SEC-TEST-01`, `SEC-TEST-02`, `SEC-TEST-15` | Completed test tx credits `testAvailableBalance` while `liveAvailableBalance === 0`; sandbox payout blocked (`400`/Error); split KPI cards verified. |
+| **F-02** | **CRITICAL** | `/src/db/schema.ts`, `/src/db/repository.ts`, `/src/server/storage.ts`, `/server.ts`, `/scripts/provision-admin.ts`, `/.env.example`, `/src/components/AdminDashboard.tsx` | First-run admin account bootstrap lacked single-use cryptographic bootstrap token verification and relied on weak/bypassable claim mechanics. | Added `adminBootstrapTokens` table and `claimAdminBootstrapAtomic` enforcing hashed single-use `bootstrapToken` (`ADMIN_BOOTSTRAP_TOKEN` or CLI-generated token via `/scripts/provision-admin.ts`) with fail-closed validation. | `e2e` Check 8 (`/api/admin/bootstrap`) | POST `/api/admin/bootstrap` without valid `bootstrapToken` returns HTTP `403`. |
+| **F-03** | **HIGH** | `/src/db/schema.ts`, `/src/db/repository.ts`, `/src/server/storage.ts`, `/server.ts` | Concurrent payment completions or settlements could race on in-memory state or duplicate `providerReference` / idempotency keys. | Implemented `SELECT ... FOR UPDATE` row-level locking in `completeTransactionAtomic` and `createSettlementAtomic`, partial/unique DB indexes (`tx_provider_ref_idx`, `tx_business_idempotency_idx`), and `updateTransactionStatusAtomic`. | `SEC-TEST-03`, `SEC-TEST-13`, `SEC-TEST-17` | Duplicate idempotency keys with altered amount raise `IdempotencyConflictError` (`409`); duplicate `providerReference` rejected. |
+| **F-04** | **HIGH** | `/src/server/paystack.ts`, `/server.ts` | Live checkout/verification flows needed strict Paystack amount, currency, merchant metadata verification and zero mock fallbacks in live mode. | Enforced authoritative Paystack verification checking exact minor-unit `amount`, `currency`, `status === 'success'`, and `metadata.businessId` match before atomic settlement; failed mismatched verification immediately marks transaction `FAILED`. | `e2e` Check 5, `SEC-TEST-12` | Live path requires verified Paystack API confirmation and rejects mismatched amount/currency/merchant metadata. |
+| **F-05** | **HIGH** | `/src/db/schema.ts`, `/src/db/repository.ts`, `/src/server/storage.ts`, `/server.ts` | Paystack webhook processing lacked durable cross-restart replay protection and needed strict fail-closed HMAC verification. | Added `webhook_replay_events` table with atomic `consumeWebhookEventDurable`, enforced mandatory raw-body `x-paystack-signature` HMAC-SHA512 validation returning HTTP `401` on missing/invalid signature, and deduplicated replayed events. | `SEC-TEST-12`, `SEC-TEST-17`, `e2e` Check 8 | Missing/forged Paystack webhook signatures return `401`; replayed event keys return `false` (`duplicate_ignored`). |
+| **F-06** | **HIGH** | `/src/server/security/crypto-utils.ts`, `/src/server/webhooks.ts`, `/server.ts` | SSRF filters could be bypassed via IPv6 literals, compact hex IPv4-mapped IPv6 (`::ffff:7f00:1`), `0.0.0.0`, wildcard DNS (`.nip.io`/`.sslip.io`), or DNS rebinding (TOCTOU). | Added `isPrivateOrReservedIp`, `resolveExternalUrlSafely` DNS lookup pinning IP/family to HTTPS/HTTP request agent without following redirects, blocking IPv6 ULA/link-local, CGNAT, metadata IPs, and `.nip.io`/`.sslip.io`. | `SEC-TEST-11`, `SEC-TEST-19`, `e2e` Check 6 | All SSRF test probes (`169.254.169.254`, `::ffff:7f00:1`, `fd00::1`, `127.0.0.1.nip.io`, `0.0.0.0`) blocked (`400` via API & unit tests). |
+| **F-07** | **HIGH** | `/server.ts` | Wildcard/permissive CORS or trusting `Host` / `X-Forwarded-Host` could enable cross-origin abuse and callback URL poisoning. | Replaced callback URL generation with `getTrustedAppBaseUrl()` derived strictly from validated `APP_URL`, enforced strict `isTrustedBrowserOrigin()` CORS allowlist (`403` on untrusted `Origin`), and set `trust proxy` to `1`. | `e2e` Check 7 | `Origin: https://evil.example` rejected with `403`; `X-Forwarded-Host: evil.example` yields zero CORS reflection. |
+| **F-08** | **HIGH** | `/src/types/index.ts`, `/src/db/schema.ts`, `/src/server/storage.ts`, `/server.ts`, `/src/components/AdminDashboard.tsx` | Single flat admin role allowed all privileged actions without mandatory MFA enrollment or per-role separation. | Added granular admin RBAC roles (`super_admin`, `compliance_admin`, `operations_admin`, `support_admin`), enforced `allowedAdminRoles` on sensitive routes, enforced `MFA_ENROLLMENT_REQUIRED` lock until TOTP enrolled, added `X-MFA-Code` step-up check, and `/api/admin/users` operator management. | `SEC-TEST-08`, `SEC-TEST-10`, `e2e` Check 4 | Unauthenticated admin endpoints return `401`; non-enrolled admin sessions gated behind `MFA_ENROLLMENT_REQUIRED` (`403`). |
+| **F-09** | **HIGH** | `/server.ts`, `/vite.config.ts` | CSP permitted `'unsafe-inline'` in `script-src`, exposing XSS surface if any injection occurred. | Removed `'unsafe-inline'` from `script-src` in `Content-Security-Policy` (`script-src 'self' https://apis.google.com https://accounts.google.com https://www.gstatic.com`) plus strict `object-src 'none'`, `base-uri 'self'`, and security headers. | `e2e` Check 7 | Live `GET /` `content-security-policy` header verified absent of `'unsafe-inline'` in `script-src`. |
+| **F-10** | **MEDIUM** | `/firestore.rules`, `/firebase-blueprint.json` | `firestore.rules` contained a hardcoded personal administrator email address in `isAdmin()`. | Removed hardcoded email completely; added `Admin` entity to `firebase-blueprint.json` and restricted `isAdmin()` strictly to `exists(/databases/$(database)/documents/admins/$(request.auth.uid))`. | `npx eslint firestore.rules` | ESLint passed cleanly (0 errors/warnings); deployed cleanly to Firestore via `fax.DeployRules`. |
+| **F-11** | **MEDIUM** | `/src/server/security/crypto-utils.ts`, `/src/db/index.ts`, `/server.ts` | Stack traces, DB errors, or auth tokens could expose credentials, DB connection URIs, or API secrets in logs. | Added `redactSensitiveText` and `redactConnectionString` sanitizing PostgreSQL/Redis URIs, Bearer tokens, Paystack/EasyTranz API keys, and sensitive JSON fields before logging. | `SEC-TEST-05`, `SEC-TEST-09` | Connection string redaction verified in `/src/db/index.ts` and server error handlers. |
+| **F-12** | **MEDIUM** | `/src/db/schema.ts`, `/src/db/repository.ts`, `/src/server/security/crypto-utils.ts`, `/src/server/security/mfa-service.ts`, `/server.ts` | TOTP codes within a 30-second window could be replayed; pending MFA login tokens lived only in memory; repeated MFA failures lacked account lockout. | Added `verifyTotpWithStep` tracking `lastTotpStep` in DB to reject same-step replays, moved `pendingLoginChallenge` persistence to PostgreSQL `mfa_challenges`, and added 5-attempt / 15-minute MFA lockout. | `SEC-TEST-06`, `SEC-TEST-10`, `SEC-TEST-18` | Same-step TOTP replay rejected; 5 failed attempts trigger 15-minute lockout (`lockedUntil`). |
+| **F-13** | **MEDIUM** | `/src/lib/firebase.ts`, `/src/components/GoogleWorkspacePanel.tsx`, `/src/db/users.ts`, `/server.ts` | Over-broad Workspace OAuth scopes (`https://mail.google.com/`, full Drive, settings, etc.) violated least-privilege; client sign-out left Firebase tokens active until natural expiry. | Pruned OAuth scopes via `remove_oauth` and `/src/lib/firebase.ts` to 5 least-privilege scopes (`documents`, `drive.file`, `gmail.send`, `forms.body`, `forms.responses.readonly`); `logout()` invokes `/api/auth/revoke-firebase` calling Admin SDK `revokeRefreshTokens` and clears Workspace UI cache. | `SEC-TEST-14`, `compile_applet` | Workspace sign-in uses strictly least-privilege scopes; server-side `revokeFirebaseUserTokens` wired on sign-out. |
+| **F-14** | **MEDIUM** | `/src/db/schema.ts`, `/src/server/storage.ts`, `/server.ts`, `/src/components/AdminDashboard.tsx`, `/src/components/BusinessPortal.tsx`, `/src/components/CustomerCheckout.tsx` | KYC verification implicitly activated real-money live processing and payouts without an explicit operational gate. | Separated `verificationStatus` from `isLiveEnabled` and `payoutEnabled`; added dedicated `/api/admin/business/:businessId/live-mode` route (`super_admin`/`compliance_admin`); unverified or sandbox-only merchants are blocked (`403`) from `live` checkout & payouts. | `SEC-TEST-16`, `e2e` Check 6 | Pending and KYC-only (`isLiveEnabled: false`) merchants cannot initialize `live` payments; explicit `setMerchantLiveMode` gate verified. |
+| **F-15** | **MEDIUM** | `/nginx.conf`, `/Dockerfile`, `/docker-compose.yml`, `/.env.example`, `/.github/workflows/security.yml` | Deployment artifacts lacked HTTPS/TLS & HSTS on Nginx, omitted backend modules in Dockerfile runner, included hardcoded DB dev passwords in Compose, and lacked security CI checks. | Added TLS 1.2/1.3 + HSTS + `X-Frame-Options DENY` + HTTP->HTTPS 301 redirect in `nginx.conf`; fixed `Dockerfile` to copy all server/db/middleware/script sources as non-root `node` user; removed hardcoded passwords in `docker-compose.yml` & `.env.example`; added `.github/workflows/security.yml`. | Config inspection + CI build steps | `npm run build`, `npm run lint`, `npx eslint firestore.rules`, `bun audit` all verified locally. |
+| **F-16** | **LOW/MED** | `/src/server/security/crypto-utils.ts`, `/src/server/security/mfa-service.ts`, `/server.ts`, `/src/components/BusinessPortal.tsx`, `/src/components/DeveloperPortal.tsx` | Recovery backup codes used lower-entropy generation, plain unpeppered hashes, and lacked user-initiated code rotation. | Upgraded backup codes to 8 × 128-bit CSPRNG codes (`ETZ-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX`) hashed with server `MFA_PEPPER` via HMAC-SHA256; added `/api/auth/mfa/backup-codes/regenerate` step-up endpoint and portal rotation UI. | `SEC-TEST-06`, `SEC-TEST-18` | Confirmed 128-bit regex format and verified immediate invalidation of prior backup codes upon rotation. |
+| **F-17** | **MEDIUM** | `/package.json`, `/package-lock.json` / `bun.lock` | `esbuild@0.18.20` (via older `tsx`) carried a known moderate/high development server vulnerability. | Upgraded `tsx` to `^4.23.15` and added `"overrides": { "esbuild": "^0.25.12" }` in `/package.json`. | `bun audit` | `bun audit` checked 531 packages with **0 vulnerabilities found**. |

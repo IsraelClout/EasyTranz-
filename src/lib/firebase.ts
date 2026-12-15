@@ -11,12 +11,13 @@ import {
   getFirestore,
   doc,
   getDocFromServer,
+  setDoc,
+  updateDoc,
   collection,
   addDoc,
   getDocs,
   query,
   where,
-  orderBy,
   limit,
   serverTimestamp,
 } from 'firebase/firestore';
@@ -31,13 +32,10 @@ export const auth = getAuth(app);
 // Google Auth Provider with Google Workspace Scopes
 export const googleAuthProvider = new GoogleAuthProvider();
 
-// Scopes for Google Docs, Drive, Gmail, and Google Forms
+// Least-Privilege Scopes for Google Docs, Drive (App Files), Gmail Send, and Google Forms
 googleAuthProvider.addScope('https://www.googleapis.com/auth/documents');
-googleAuthProvider.addScope('https://www.googleapis.com/auth/drive');
 googleAuthProvider.addScope('https://www.googleapis.com/auth/drive.file');
 googleAuthProvider.addScope('https://www.googleapis.com/auth/gmail.send');
-googleAuthProvider.addScope('https://www.googleapis.com/auth/gmail.compose');
-googleAuthProvider.addScope('https://www.googleapis.com/auth/gmail.readonly');
 googleAuthProvider.addScope('https://www.googleapis.com/auth/forms.body');
 googleAuthProvider.addScope('https://www.googleapis.com/auth/forms.responses.readonly');
 
@@ -116,6 +114,32 @@ export const initAuth = (
   });
 };
 
+export async function syncFirebaseUserProfile(user: User): Promise<void> {
+  if (!user || !user.email) return;
+  const userRef = doc(db, 'users', user.uid);
+  try {
+    const snap = await getDocFromServer(userRef);
+    if (!snap.exists()) {
+      await setDoc(userRef, {
+        uid: user.uid,
+        email: user.email,
+        displayName: (user.displayName || '').slice(0, 150),
+        photoUrl: (user.photoURL || '').slice(0, 500),
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(userRef, {
+        displayName: (user.displayName || '').slice(0, 150),
+        photoUrl: (user.photoURL || '').slice(0, 500),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    // Non-blocking: do not break sign-in flow if offline
+    console.warn('Firestore user profile sync skipped:', err instanceof Error ? err.message : err);
+  }
+}
+
 export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
@@ -126,6 +150,7 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
       throw new Error('Failed to retrieve OAuth access token from Google sign-in.');
     }
     cachedAccessToken = token;
+    syncFirebaseUserProfile(result.user);
     return { user: result.user, accessToken: token };
   } catch (error: any) {
     console.error('Sign-in error:', error);
@@ -140,6 +165,13 @@ export const getAccessToken = async (): Promise<string | null> => {
 };
 
 export const logout = async () => {
+  try {
+    if (auth.currentUser) {
+      await authFetch('/api/auth/revoke-firebase', { method: 'POST' });
+    }
+  } catch {
+    // Proceed cleanly with client sign-out even if offline
+  }
   await signOut(auth);
   cachedAccessToken = null;
 };

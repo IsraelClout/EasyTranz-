@@ -2,27 +2,28 @@ import crypto from 'crypto';
 import dns from 'dns/promises';
 import net from 'net';
 
-// 256-bit Encryption Key (32 bytes)
-// Read from FIELD_ENCRYPTION_KEY in process.env; in non-production dev/sandbox, derive a process-local ephemeral key if unset.
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
-function initKey(envVarName: string): Buffer {
-  const configured = process.env[envVarName];
-  if (configured && configured.trim().length > 0) {
-    return crypto.createHash('sha256').update(configured.trim()).digest();
+function initKey(envVarName: string, fallbackEnvName?: string): Buffer {
+  const configured = process.env[envVarName]?.trim() || (fallbackEnvName ? process.env[fallbackEnvName]?.trim() : '');
+  if (configured && configured.length > 0) {
+    if (IS_PRODUCTION && configured.length < 24) {
+      throw new Error(`[SECURITY FATAL] Secret ${envVarName} is too weak for production (min 24 chars).`);
+    }
+    return crypto.createHash('sha256').update(configured).digest();
   }
   if (IS_PRODUCTION) {
     throw new Error(`[SECURITY FATAL] Missing required environment secret: ${envVarName}`);
   }
-  // Ephemeral non-hardcoded key for local development / test preview only
   return crypto.randomBytes(32);
 }
 
 const MASTER_KEY: Buffer = initKey('FIELD_ENCRYPTION_KEY');
 const API_KEY_PEPPER: Buffer = initKey('API_KEY_PEPPER');
+const MFA_PEPPER: Buffer = initKey('MFA_PEPPER', 'API_KEY_PEPPER');
 
 const ALGORITHM = 'aes-256-gcm';
-const IV_LENGTH = 12; // Standard for GCM
+const IV_LENGTH = 12;
 
 export interface PasswordHashResult {
   hash: string;
@@ -30,9 +31,18 @@ export interface PasswordHashResult {
 }
 
 /**
+ * Redacts credentials, tokens, API keys, and connection URIs from logs/errors (F-11)
+ */
+export function redactSensitiveText(input: string): string {
+  return String(input || '')
+    .replace(/([a-zA-Z0-9+.-]+:\/\/)([^:@/\s]+):([^@/\s]+)@/g, '$1[REDACTED]:[REDACTED]@')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
+    .replace(/\b(sk_live|sk_test|pk_live|pk_test|etz_live|etz_test|etz_sess|whsec)_[A-Za-z0-9_-]+/g, '$1_[REDACTED]')
+    .replace(/("(?:password|token|secret|passcode|otp|apiKey|authorization|cookie)"\s*:\s*")[^"]*(")/gi, '$1[REDACTED]$2');
+}
+
+/**
  * Cryptographic Field-Level AES-256-GCM Encryption
- * Encrypts sensitive PII (e.g., Ghana Card numbers, Tax IDs, settlement account tokens)
- * Format: v1:<iv_hex>:<auth_tag_hex>:<ciphertext_hex>
  */
 export function encryptField(plaintext: string): string {
   if (!plaintext) return '';
@@ -47,8 +57,7 @@ export function encryptField(plaintext: string): string {
 }
 
 /**
- * Cryptographic Field-Level AES-256-GCM Decryption
- * Fail-closed: throws an error on malformed or tampered ciphertext instead of returning corrupt data.
+ * Cryptographic Field-Level AES-256-GCM Decryption (fail-closed)
  */
 export function decryptField(cipherWithMeta: string): string {
   if (!cipherWithMeta) return '';
@@ -82,10 +91,18 @@ export function decryptField(cipherWithMeta: string): string {
 }
 
 /**
- * Keyed HMAC-SHA256 for secret API key storage (resistant to rainbow tables and timing leaks)
+ * Keyed HMAC-SHA256 for secret API key storage
  */
 export function hashApiKey(rawKey: string): string {
   return crypto.createHmac('sha256', API_KEY_PEPPER).update(rawKey).digest('hex');
+}
+
+/**
+ * Keyed HMAC-SHA256 for MFA backup codes & OTPs with server pepper (F-16)
+ */
+export function hashPepperedSecretCode(code: string): string {
+  const normalized = String(code || '').trim().replace(/\s+/g, '').toUpperCase();
+  return crypto.createHmac('sha256', MFA_PEPPER).update(normalized).digest('hex');
 }
 
 /**
@@ -143,7 +160,6 @@ export function safeStringEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
   const bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) {
-    // Burn equal time before returning false
     crypto.timingSafeEqual(bufA, bufA);
     return false;
   }
@@ -173,7 +189,7 @@ export function validatePasswordStrength(password: string): { valid: boolean; re
 }
 
 /**
- * Masks sensitive strings like MoMo numbers or National IDs (e.g., 0244••••567)
+ * Masks sensitive strings like MoMo numbers or National IDs
  */
 export function maskSensitiveValue(value: string, visibleStart = 4, visibleEnd = 3): string {
   if (!value) return '****';
@@ -183,9 +199,6 @@ export function maskSensitiveValue(value: string, visibleStart = 4, visibleEnd =
   return `${value.slice(0, visibleStart)}${'•'.repeat(Math.max(4, value.length - visibleStart - visibleEnd))}${value.slice(-visibleEnd)}`;
 }
 
-/**
- * RFC 4648 Base32 Decode & Encode helpers for TOTP
- */
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 export function generateBase32Secret(length = 32): string {
@@ -214,13 +227,16 @@ function base32ToBuffer(base32: string): Buffer {
   return buffer;
 }
 
+export function getCurrentTotpStep(): number {
+  return Math.floor(Math.floor(Date.now() / 1000) / 30);
+}
+
 /**
- * RFC 6238 TOTP (Time-based One-Time Password) Generation
+ * RFC 6238 TOTP Generation
  */
 export function generateTotp(secretBase32: string, stepOffset = 0): string {
   const key = base32ToBuffer(secretBase32);
-  const epoch = Math.floor(Date.now() / 1000);
-  const counter = Math.floor(epoch / 30) + stepOffset;
+  const counter = getCurrentTotpStep() + stepOffset;
 
   const counterBuffer = Buffer.alloc(8);
   let temp = counter;
@@ -242,55 +258,106 @@ export function generateTotp(secretBase32: string, stepOffset = 0): string {
 }
 
 /**
- * Validates a 6-digit TOTP token with +/- 1 window tolerance (30s drift)
- * Guards against unequal length before calling crypto.timingSafeEqual.
+ * Validates a 6-digit TOTP token with +/- 1 window tolerance AND enforces TOTP step replay protection (F-12).
  */
-export function verifyTotp(secretBase32: string, token: string): boolean {
+export function verifyTotpWithStep(
+  secretBase32: string,
+  token: string,
+  lastAcceptedStep?: number | null
+): { valid: boolean; step?: number; replayed?: boolean } {
   const cleanToken = (token || '').trim().replace(/\s+/g, '');
-  if (!/^\d{6}$/.test(cleanToken)) return false;
+  if (!/^\d{6}$/.test(cleanToken)) return { valid: false };
 
+  const currentStep = getCurrentTotpStep();
   const tokenBuf = Buffer.from(cleanToken, 'utf8');
+
   for (let window = -1; window <= 1; window++) {
     const generated = generateTotp(secretBase32, window);
     const genBuf = Buffer.from(generated, 'utf8');
     if (genBuf.length === tokenBuf.length && crypto.timingSafeEqual(genBuf, tokenBuf)) {
-      return true;
+      const matchedStep = currentStep + window;
+      if (typeof lastAcceptedStep === 'number' && matchedStep <= lastAcceptedStep) {
+        return { valid: false, replayed: true, step: matchedStep };
+      }
+      return { valid: true, step: matchedStep };
     }
+  }
+  return { valid: false };
+}
+
+/**
+ * Legacy helper preserved for utility calls
+ */
+export function verifyTotp(secretBase32: string, token: string): boolean {
+  return verifyTotpWithStep(secretBase32, token).valid;
+}
+
+function isPrivateIpv4Parts(a: number, b: number, c: number): boolean {
+  if (
+    a === 0 || // 0.0.0.0/8
+    a === 10 || // 10.0.0.0/8
+    a === 127 || // 127.0.0.0/8 loopback
+    (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64.0.0/10
+    (a === 169 && b === 254) || // Link-local / Cloud Metadata 169.254.0.0/16
+    (a === 172 && b >= 16 && b <= 31) || // RFC1918 172.16.0.0/12
+    (a === 192 && b === 0 && c === 0) || // IETF Protocol 192.0.0.0/24
+    (a === 192 && b === 0 && c === 2) || // TEST-NET-1
+    (a === 192 && b === 168) || // RFC1918 192.168.0.0/16
+    (a === 198 && (b === 18 || b === 19)) || // Benchmarking 198.18.0.0/15
+    (a === 198 && b === 51 && c === 100) || // TEST-NET-2
+    (a === 203 && b === 0 && c === 113) || // TEST-NET-3
+    a >= 224 // Multicast (224.0.0.0/4) & Reserved/Broadcast (240.0.0.0/4)
+  ) {
+    return true;
   }
   return false;
 }
 
 /**
- * Evaluates whether an IPv4/IPv6 address belongs to loopback, link-local, metadata, or private ranges
+ * Evaluates whether an IPv4/IPv6 address belongs to loopback, link-local, metadata, or private ranges (F-06)
  */
 export function isPrivateOrReservedIp(ip: string): boolean {
-  const normalized = ip.replace(/^::ffff:/i, '').toLowerCase();
+  const raw = String(ip || '').trim().toLowerCase().split('%')[0];
+  if (!raw) return true;
+
+  // Handle IPv4-mapped IPv6 dotted form: ::ffff:127.0.0.1
+  const normalized = raw.replace(/^::ffff:/i, '');
 
   if (normalized === '::1' || normalized === '::' || normalized === '0.0.0.0') {
     return true;
   }
 
-  // IPv6 unique local (fc00::/7) or link-local (fe80::/10)
-  if (normalized.startsWith('fc') || normalized.startsWith('fd') || normalized.startsWith('fe80:') || normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) {
-    return true;
+  // Handle IPv4-mapped IPv6 compact hex form e.g. ::ffff:7f00:1 or ::ffff:7f00:0001
+  const hexMappedMatch = raw.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (hexMappedMatch) {
+    const hi = parseInt(hexMappedMatch[1], 16);
+    const lo = parseInt(hexMappedMatch[2], 16);
+    const a = (hi >> 8) & 0xff;
+    const b = hi & 0xff;
+    const c = (lo >> 8) & 0xff;
+    return isPrivateIpv4Parts(a, b, c);
   }
 
   if (net.isIPv4(normalized)) {
-    const parts = normalized.split('.').map(Number);
-    const [a, b] = parts;
-    // 10.0.0.0/8, 127.0.0.0/8 (loopback), 0.0.0.0/8, 169.254.0.0/16 (link-local & AWS/GCP metadata),
-    // 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 (CGNAT)
-    if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    ) {
-      return true;
-    }
+    const [a, b, c] = normalized.split('.').map(Number);
+    return isPrivateIpv4Parts(a, b, c);
+  }
+
+  // IPv6 checks: ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), NAT64 (64:ff9b::), Teredo (2001:0::)
+  if (
+    normalized.startsWith('fc') ||
+    normalized.startsWith('fd') ||
+    normalized.startsWith('fe8') ||
+    normalized.startsWith('fe9') ||
+    normalized.startsWith('fea') ||
+    normalized.startsWith('feb') ||
+    normalized.startsWith('ff') ||
+    normalized.startsWith('64:ff9b:') ||
+    normalized === '::1' ||
+    normalized.startsWith('0:0:0:0:0:0:0:1') ||
+    normalized.startsWith('0:0:0:0:0:0:0:0')
+  ) {
+    return true;
   }
 
   return false;
@@ -319,7 +386,10 @@ export function validateWebhookUrlSyntax(rawUrl: string): { valid: boolean; reas
       hostname.endsWith('.localhost') ||
       hostname.endsWith('.local') ||
       hostname.endsWith('.internal') ||
-      hostname === 'metadata.google.internal'
+      hostname.endsWith('.nip.io') ||
+      hostname.endsWith('.sslip.io') ||
+      hostname === 'metadata.google.internal' ||
+      hostname === 'metadata'
     ) {
       return { valid: false, reason: 'Internal, loopback, or metadata hostnames are blocked.' };
     }
@@ -335,20 +405,27 @@ export function validateWebhookUrlSyntax(rawUrl: string): { valid: boolean; reas
 }
 
 /**
- * Full async SSRF guard with DNS resolution verification before outbound fetch
+ * Resolves external URL and returns validated pinned IP + family to prevent TOCTOU DNS rebinding (F-06)
  */
-export async function validateExternalUrlAsync(rawUrl: string): Promise<{ valid: boolean; reason?: string; parsed?: URL }> {
+export async function resolveExternalUrlSafely(rawUrl: string): Promise<{
+  valid: boolean;
+  reason?: string;
+  parsed?: URL;
+  resolvedIp?: string;
+  family?: 4 | 6;
+}> {
   const syntaxCheck = validateWebhookUrlSyntax(rawUrl);
   if (!syntaxCheck.valid || !syntaxCheck.parsed) {
     return syntaxCheck;
   }
 
   const hostname = syntaxCheck.parsed.hostname.replace(/^\[|\]$/g, '');
-  if (net.isIP(hostname)) {
+  const ipVer = net.isIP(hostname);
+  if (ipVer === 4 || ipVer === 6) {
     if (isPrivateOrReservedIp(hostname)) {
       return { valid: false, reason: 'Private or reserved IP target rejected.' };
     }
-    return syntaxCheck;
+    return { valid: true, parsed: syntaxCheck.parsed, resolvedIp: hostname, family: ipVer };
   }
 
   try {
@@ -361,14 +438,25 @@ export async function validateExternalUrlAsync(rawUrl: string): Promise<{ valid:
         return { valid: false, reason: `Webhook hostname resolved to restricted IP (${rec.address}).` };
       }
     }
-    return syntaxCheck;
+    const primary = records[0];
+    return {
+      valid: true,
+      parsed: syntaxCheck.parsed,
+      resolvedIp: primary.address,
+      family: primary.family === 6 ? 6 : 4,
+    };
   } catch {
     return { valid: false, reason: 'DNS resolution failed for webhook endpoint.' };
   }
 }
 
+export async function validateExternalUrlAsync(rawUrl: string): Promise<{ valid: boolean; reason?: string; parsed?: URL }> {
+  const res = await resolveExternalUrlSafely(rawUrl);
+  return { valid: res.valid, reason: res.reason, parsed: res.parsed };
+}
+
 /**
- * Creates a cryptographically verifiable HMAC-SHA256 hash chain entry for financial audit logs
+ * Creates a cryptographically verifiable SHA-256 hash chain entry for financial audit logs
  */
 export function computeAuditHashChain(previousHash: string, entryPayload: object): string {
   const data = `${previousHash}|${JSON.stringify(entryPayload)}`;

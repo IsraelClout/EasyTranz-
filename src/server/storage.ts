@@ -17,7 +17,7 @@ import {
   SmsMessage,
 } from '../types/index.ts';
 import { smsGateway } from './sms.ts';
-import { financialLedger } from './ledger/ledger.ts';
+import { financialLedger, type JournalEntry } from './ledger/ledger.ts';
 import { dualAuthManager } from './security/dual-authorization.ts';
 import {
   hashPassword,
@@ -27,6 +27,8 @@ import {
   validatePasswordStrength,
   maskSensitiveValue,
 } from './security/crypto-utils.ts';
+import { dbRepository, HydratedSystemState, PersistedAdminRecord, isCloudSqlConfigured } from '../db/repository.ts';
+import { mfaService } from './security/mfa-service.ts';
 
 export class IdempotencyConflictError extends Error {
   constructor(message: string) {
@@ -39,6 +41,13 @@ export class InvalidStateTransitionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'InvalidStateTransitionError';
+  }
+}
+
+export class BusinessPolicyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BusinessPolicyError';
   }
 }
 
@@ -55,7 +64,6 @@ const ALLOWED_TX_TRANSITIONS: Record<TransactionStatus, TransactionStatus[]> = {
   REVERSED: [],
 };
 
-// Cryptographically random Business ID generator
 export function generateBusinessId(): string {
   const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
   let rand = '';
@@ -88,11 +96,21 @@ export function maskPhoneNumber(phone: string): string {
   return maskSensitiveValue((phone || '').replace(/\s+/g, ''), 4, 3);
 }
 
-// --- Safe Output Sanitizers (Never leak password hashes, raw API keys, or internal secrets) ---
-
 export function toSafeBusiness(business: Business): Omit<Business, 'passwordHash'> {
   const { passwordHash: _omit, ...safe } = business;
-  return safe;
+  return {
+    ...safe,
+    liveAvailableBalance: business.liveAvailableBalance ?? 0,
+    livePendingBalance: business.livePendingBalance ?? 0,
+    liveTotalVolume: business.liveTotalVolume ?? 0,
+    testAvailableBalance: business.testAvailableBalance ?? 0,
+    testPendingBalance: business.testPendingBalance ?? 0,
+    testTotalVolume: business.testTotalVolume ?? 0,
+    // Compatibility fields mirror strictly LIVE balances only (F-01)
+    availableBalance: business.liveAvailableBalance ?? 0,
+    pendingBalance: business.livePendingBalance ?? 0,
+    totalVolume: business.liveTotalVolume ?? 0,
+  };
 }
 
 export function toPublicCheckoutInfo(business: Business) {
@@ -104,6 +122,7 @@ export function toPublicCheckoutInfo(business: Business) {
     network: business.network,
     verificationStatus: business.verificationStatus,
     isLiveEnabled: business.isLiveEnabled,
+    payoutEnabled: Boolean(business.payoutEnabled),
     qrUrl: business.qrUrl,
   };
 }
@@ -116,6 +135,8 @@ export function toPublicTransactionReceipt(tx: Transaction) {
     companyName: tx.companyName,
     receiverName: tx.receiverName,
     amount: tx.amount,
+    feeAmount: tx.feeAmount,
+    netAmount: tx.netAmount,
     currency: tx.currency,
     channel: tx.channel,
     status: tx.status,
@@ -157,15 +178,7 @@ class StorageEngine {
   private refunds: Refund[] = [];
   private auditLogs: AuditLog[] = [];
   private smsMessages: SmsMessage[] = [];
-  private adminUser = {
-    id: 'admin_sys_01',
-    email: 'admin@easytranz.internal',
-    name: 'Platform Administrator',
-    role: 'super_admin' as const,
-    passwordHash: '', // Empty until claimed via first-run setup or verified against ADMIN_PASSCODE env var
-    passwordClaimed: false,
-    lastLoginAt: new Date().toISOString(),
-  };
+  private adminAccounts: Map<string, PersistedAdminRecord> = new Map();
   private platformSettings: PlatformSettings = {
     maintenanceMode: false,
     momoPromptSimulatorEnabled: true,
@@ -179,14 +192,15 @@ class StorageEngine {
   };
 
   constructor() {
-    this.seedInitialData();
+    if (process.env.NODE_ENV !== 'production') {
+      this.seedDevelopmentData();
+    }
   }
 
-  private seedInitialData() {
-    // 1. Seed flagship verified merchant: Accra Fresh Mart Ltd (storefront checkout enabled; portal login requires user-registered password)
+  private seedDevelopmentData() {
+    // 1. Flagship sandbox-verified merchant (zero real-money live balances; sandbox test balances isolated in test_*)
     const b1Id = crypto.randomUUID();
     const b1Code = 'ETZ-GH-8F29K7X4';
-    const b1QrToken = crypto.randomBytes(16).toString('hex');
     const b1: Business = {
       id: b1Id,
       businessId: b1Code,
@@ -205,10 +219,18 @@ class StorageEngine {
       description: 'Premium organic grocery, bakery, and beverage retailer in Osu.',
       verificationStatus: 'verified',
       isLiveEnabled: true,
-      totalVolume: 4850000,
-      availableBalance: 3240000,
-      pendingBalance: 1610000,
-      qrToken: b1QrToken,
+      payoutEnabled: true,
+      kycTier: 3,
+      liveTotalVolume: 0,
+      liveAvailableBalance: 0,
+      livePendingBalance: 0,
+      testTotalVolume: 4850000,
+      testAvailableBalance: 3240000,
+      testPendingBalance: 0,
+      totalVolume: 0,
+      availableBalance: 0,
+      pendingBalance: 0,
+      qrToken: crypto.randomBytes(16).toString('hex'),
       qrUrl: `/pay/${b1Code}`,
       passwordHash: '',
       createdAt: new Date(Date.now() - 30 * 86400000).toISOString(),
@@ -216,10 +238,9 @@ class StorageEngine {
     };
     this.businesses.set(b1.businessId, b1);
 
-    // 2. Seed second verified merchant: Kumasi Hardware & Electricals
+    // 2. Second dev merchant
     const b2Id = crypto.randomUUID();
     const b2Code = 'ETZ-GH-5N32P9Q1';
-    const b2QrToken = crypto.randomBytes(16).toString('hex');
     const b2: Business = {
       id: b2Id,
       businessId: b2Code,
@@ -238,10 +259,18 @@ class StorageEngine {
       description: 'Wholesale distribution of electrical accessories, wiring, and tools.',
       verificationStatus: 'verified',
       isLiveEnabled: true,
-      totalVolume: 8920000,
-      availableBalance: 6100000,
-      pendingBalance: 2820000,
-      qrToken: b2QrToken,
+      payoutEnabled: true,
+      kycTier: 2,
+      liveTotalVolume: 0,
+      liveAvailableBalance: 0,
+      livePendingBalance: 0,
+      testTotalVolume: 8920000,
+      testAvailableBalance: 6100000,
+      testPendingBalance: 0,
+      totalVolume: 0,
+      availableBalance: 0,
+      pendingBalance: 0,
+      qrToken: crypto.randomBytes(16).toString('hex'),
       qrUrl: `/pay/${b2Code}`,
       passwordHash: '',
       createdAt: new Date(Date.now() - 45 * 86400000).toISOString(),
@@ -249,10 +278,9 @@ class StorageEngine {
     };
     this.businesses.set(b2.businessId, b2);
 
-    // 3. Seed pending merchant: TechNova Solutions GH
+    // 3. Pending unverified merchant (no live checkout or payouts)
     const b3Id = crypto.randomUUID();
     const b3Code = 'ETZ-GH-3W71L4V8';
-    const b3QrToken = crypto.randomBytes(16).toString('hex');
     const b3: Business = {
       id: b3Id,
       businessId: b3Code,
@@ -271,10 +299,18 @@ class StorageEngine {
       description: 'IT consulting, POS systems installation, and enterprise software.',
       verificationStatus: 'pending',
       isLiveEnabled: false,
+      payoutEnabled: false,
+      kycTier: 1,
+      liveTotalVolume: 0,
+      liveAvailableBalance: 0,
+      livePendingBalance: 0,
+      testTotalVolume: 0,
+      testAvailableBalance: 0,
+      testPendingBalance: 0,
       totalVolume: 0,
       availableBalance: 0,
       pendingBalance: 0,
-      qrToken: b3QrToken,
+      qrToken: crypto.randomBytes(16).toString('hex'),
       qrUrl: `/pay/${b3Code}`,
       passwordHash: '',
       createdAt: new Date(Date.now() - 2 * 86400000).toISOString(),
@@ -282,7 +318,7 @@ class StorageEngine {
     };
     this.businesses.set(b3.businessId, b3);
 
-    // Seed sample transactions
+    // Seed sample sandbox transactions (strictly environment='test')
     const tx1: Transaction = {
       id: crypto.randomUUID(),
       reference: 'ETX-2026-A17F9D2E',
@@ -290,6 +326,8 @@ class StorageEngine {
       companyName: b1.companyName,
       receiverName: b1.receiverName,
       amount: 15000,
+      feeAmount: 225,
+      netAmount: 14775,
       currency: 'GHS',
       channel: 'mtn_momo',
       customerName: 'Kojo Antwi',
@@ -316,6 +354,8 @@ class StorageEngine {
       companyName: b1.companyName,
       receiverName: b1.receiverName,
       amount: 45000,
+      feeAmount: 675,
+      netAmount: 44325,
       currency: 'GHS',
       channel: 'telecel_cash',
       customerName: 'Abena Serwaa',
@@ -335,62 +375,9 @@ class StorageEngine {
       updatedAt: new Date(Date.now() - 4 * 3600000 + 45000).toISOString(),
     };
 
-    const tx3: Transaction = {
-      id: crypto.randomUUID(),
-      reference: 'ETX-2026-3C9A0027',
-      businessId: b1Code,
-      companyName: b1.companyName,
-      receiverName: b1.receiverName,
-      amount: 98000,
-      currency: 'GHS',
-      channel: 'card',
-      customerName: 'David Osei',
-      customerEmail: 'david.osei@ghana-invest.com',
-      status: 'SUCCESSFUL',
-      environment: 'test',
-      provider: 'paystack',
-      providerReference: 'pstk_test_tr_8392104',
-      riskScore: 0.12,
-      riskAnalysis: {
-        recommendation: 'APPROVE',
-        confidence: 0.92,
-        reasons: ['3D-Secure 2.0 authorized card', 'Billing zip matched GH'],
-      },
-      createdAt: new Date(Date.now() - 12 * 3600000).toISOString(),
-      updatedAt: new Date(Date.now() - 12 * 3600000 + 120000).toISOString(),
-    };
-
-    const tx4: Transaction = {
-      id: crypto.randomUUID(),
-      reference: 'ETX-2026-7E19D834',
-      businessId: b1Code,
-      companyName: b1.companyName,
-      receiverName: b1.receiverName,
-      amount: 120000,
-      currency: 'GHS',
-      channel: 'mtn_momo',
-      customerName: 'Unknown Customer',
-      customerPhone: '0240998877',
-      status: 'FAILED',
-      errorMessage: 'User cancelled USSD prompt or timeout exceeded',
-      environment: 'test',
-      provider: 'ghana_momo_simulator',
-      riskScore: 0.42,
-      riskAnalysis: {
-        recommendation: 'FLAG',
-        confidence: 0.81,
-        reasons: ['High amount for first-time customer', 'USSD session timed out after 90 seconds'],
-      },
-      createdAt: new Date(Date.now() - 1 * 86400000).toISOString(),
-      updatedAt: new Date(Date.now() - 1 * 86400000 + 95000).toISOString(),
-    };
-
     this.transactions.set(tx1.reference, tx1);
     this.transactions.set(tx2.reference, tx2);
-    this.transactions.set(tx3.reference, tx3);
-    this.transactions.set(tx4.reference, tx4);
 
-    // Seed developer account (strictly tenant-linked, no hardcoded password backdoor)
     const devId = crypto.randomUUID();
     const dev: DeveloperAccount = {
       id: devId,
@@ -405,59 +392,12 @@ class StorageEngine {
       createdAt: new Date(Date.now() - 10 * 86400000).toISOString(),
     };
     this.developerAccounts.set(dev.id, dev);
+  }
 
-    this.auditLogs.push(
-      {
-        id: crypto.randomUUID(),
-        actorType: 'admin',
-        actorId: 'admin_sys_01',
-        action: 'BUSINESS_VERIFICATION_APPROVED',
-        details: `Merchant ${b1.companyName} (${b1.businessId}) KYC documents approved and live mode granted.`,
-        ipAddress: '102.176.65.12',
-        createdAt: new Date(Date.now() - 25 * 86400000).toISOString(),
-      },
-      {
-        id: crypto.randomUUID(),
-        actorType: 'merchant',
-        actorId: b1.businessId,
-        action: 'QR_CREDENTIAL_DOWNLOADED',
-        details: 'High-resolution dynamic payment QR downloaded in SVG format.',
-        ipAddress: '154.160.22.4',
-        createdAt: new Date(Date.now() - 20 * 86400000).toISOString(),
-      },
-      {
-        id: crypto.randomUUID(),
-        actorType: 'customer',
-        actorId: 'customer_checkout',
-        action: 'PAYMENT_COMPLETED',
-        details: `Successful MTN MoMo payment of 150.00 GHS for reference ${tx1.reference}.`,
-        ipAddress: '197.251.134.89',
-        createdAt: tx1.updatedAt,
-      }
-    );
-
-    this.smsMessages.push(
-      {
-        id: 'sms_seed_01',
-        recipientPhone: maskPhoneNumber(b1.momoNumber),
-        recipientName: b1.ownerName,
-        recipientType: 'merchant',
-        senderId: 'EasyTranz',
-        message: `Welcome to EasyTranz! Your business "${b1.companyName}" is successfully registered. Your unique Business ID is ${b1.businessId}.`,
-        status: 'DELIVERED',
-        deliveredAt: new Date(Date.now() - 30 * 86400000).toISOString(),
-      },
-      {
-        id: 'sms_seed_03',
-        recipientPhone: maskPhoneNumber('0244987654'),
-        recipientName: 'Esi Poku',
-        recipientType: 'customer',
-        senderId: 'EasyTranz',
-        message: `EasyTranz: Payment of GH₵150.00 to ${b1.companyName} was SUCCESSFUL. Ref: ${tx1.reference}.`,
-        status: 'DELIVERED',
-        deliveredAt: tx1.updatedAt,
-      }
-    );
+  public computeFeePesewas(amountPesewas: number): number {
+    const feePct = (this.platformSettings.platformFeePercent || 1.5) / 100;
+    const capPesewas = Math.round((this.platformSettings.feeCapGHS || 25) * 100);
+    return Math.min(Math.round(amountPesewas * feePct), capPesewas);
   }
 
   // --- Business Operations ---
@@ -512,6 +452,14 @@ class StorageEngine {
       description: (input.description || '').trim(),
       verificationStatus: 'pending',
       isLiveEnabled: false,
+      payoutEnabled: false,
+      kycTier: 1,
+      liveTotalVolume: 0,
+      liveAvailableBalance: 0,
+      livePendingBalance: 0,
+      testTotalVolume: 0,
+      testAvailableBalance: 0,
+      testPendingBalance: 0,
       totalVolume: 0,
       availableBalance: 0,
       pendingBalance: 0,
@@ -523,15 +471,19 @@ class StorageEngine {
     };
 
     this.businesses.set(businessId, newBusiness);
+    await dbRepository.persistBusiness(newBusiness).catch((e) => {
+      if (process.env.NODE_ENV === 'production') throw e;
+    });
 
     const sms = smsGateway.createMerchantRegistrationSms(newBusiness);
     this.smsMessages.unshift(sms);
+    dbRepository.queuePersistSmsMessage(sms);
 
     this.addAuditLog({
       actorType: 'merchant',
       actorId: businessId,
       action: 'BUSINESS_REGISTERED',
-      details: `New merchant registered: ${newBusiness.companyName} (${businessId}).`,
+      details: `New merchant registered: ${newBusiness.companyName} (${businessId}). Pending KYC verification.`,
     });
 
     return { business: newBusiness, sms };
@@ -582,27 +534,89 @@ class StorageEngine {
     );
   }
 
+  public canBusinessAcceptLivePayments(business: Business): boolean {
+    return business.verificationStatus === 'verified' && Boolean(business.isLiveEnabled);
+  }
+
   public updateBusinessVerification(
     businessId: string,
     status: Business['verificationStatus'],
-    adminActorId = 'admin_console'
+    adminActorId = 'admin_console',
+    options?: { enableLiveMode?: boolean; enablePayouts?: boolean; kycTier?: 1 | 2 | 3 }
   ): Business | undefined {
     const business = this.getBusiness(businessId);
     if (!business) return undefined;
 
+    const now = new Date().toISOString();
     business.verificationStatus = status;
-    business.isLiveEnabled = status === 'verified';
-    business.updatedAt = new Date().toISOString();
+
+    if (status === 'verified') {
+      business.approvedBy = adminActorId;
+      business.approvedAt = now;
+      if (options?.kycTier) business.kycTier = options.kycTier;
+      if (options?.enableLiveMode !== undefined) {
+        business.isLiveEnabled = options.enableLiveMode;
+        if (options.enableLiveMode) {
+          business.liveEnabledBy = adminActorId;
+          business.liveEnabledAt = now;
+        }
+      } else {
+        // Explicit approval activates live checkout if not deferred
+        business.isLiveEnabled = true;
+        business.liveEnabledBy = adminActorId;
+        business.liveEnabledAt = now;
+      }
+      business.payoutEnabled = options?.enablePayouts !== undefined ? options.enablePayouts : business.isLiveEnabled;
+    } else {
+      // Any non-verified status (pending, suspended, rejected) immediately revokes live processing & payouts (F-14)
+      business.isLiveEnabled = false;
+      business.payoutEnabled = false;
+    }
+
+    business.updatedAt = now;
     this.businesses.set(business.businessId, business);
+    dbRepository.queuePersistBusiness(business);
 
     this.addAuditLog({
       actorType: 'admin',
       actorId: adminActorId,
       action: `BUSINESS_STATUS_${status.toUpperCase()}`,
-      details: `Merchant ${business.companyName} (${business.businessId}) status changed to ${status}. Live enabled: ${business.isLiveEnabled}.`,
+      details: `Merchant ${business.companyName} (${business.businessId}) status=${status}, liveEnabled=${business.isLiveEnabled}, payoutEnabled=${business.payoutEnabled}.`,
     });
 
     return business;
+  }
+
+  public setMerchantLiveMode(
+    businessId: string,
+    enabled: boolean,
+    adminActorId: string,
+    payoutEnabled?: boolean
+  ): { success: boolean; business?: Business; error?: string } {
+    const business = this.getBusiness(businessId);
+    if (!business) return { success: false, error: 'Business not found.' };
+    if (enabled && business.verificationStatus !== 'verified') {
+      return { success: false, error: 'Cannot enable LIVE mode until merchant KYC verification is approved.' };
+    }
+    const now = new Date().toISOString();
+    business.isLiveEnabled = enabled;
+    business.payoutEnabled = enabled ? (payoutEnabled ?? true) : false;
+    if (enabled) {
+      business.liveEnabledBy = adminActorId;
+      business.liveEnabledAt = now;
+    }
+    business.updatedAt = now;
+    this.businesses.set(business.businessId, business);
+    dbRepository.queuePersistBusiness(business);
+
+    this.addAuditLog({
+      actorType: 'admin',
+      actorId: adminActorId,
+      action: enabled ? 'MERCHANT_LIVE_ENABLED' : 'MERCHANT_LIVE_DISABLED',
+      details: `Merchant ${business.businessId} live mode set to ${enabled} (payoutEnabled=${business.payoutEnabled}).`,
+    });
+
+    return { success: true, business };
   }
 
   public rotateQrCode(businessId: string): Business | undefined {
@@ -612,6 +626,7 @@ class StorageEngine {
     business.qrToken = crypto.randomBytes(16).toString('hex');
     business.updatedAt = new Date().toISOString();
     this.businesses.set(business.businessId, business);
+    dbRepository.queuePersistBusiness(business);
 
     this.addAuditLog({
       actorType: 'merchant',
@@ -623,7 +638,31 @@ class StorageEngine {
     return business;
   }
 
-  // --- Transactions & Strict Finite State Machine ---
+  public async resetMerchantPassword(identifier: string, newPassword: string): Promise<{ success: boolean; business?: Business; error?: string }> {
+    const business = this.getBusiness(identifier);
+    if (!business) {
+      return { success: false, error: 'Merchant account not found.' };
+    }
+    const strength = validatePasswordStrength(newPassword);
+    if (!strength.valid) {
+      return { success: false, error: strength.reason || 'Password does not meet security requirements.' };
+    }
+    business.passwordHash = await hashPassword(newPassword);
+    business.updatedAt = new Date().toISOString();
+    this.businesses.set(business.businessId, business);
+    dbRepository.queuePersistBusiness(business);
+
+    this.addAuditLog({
+      actorType: 'merchant',
+      actorId: business.businessId,
+      action: 'MERCHANT_PASSWORD_RESET',
+      details: `Merchant password reset completed for ${business.companyName} (${business.businessId}).`,
+    });
+
+    return { success: true, business };
+  }
+
+  // --- Transactions & Strict Environment-Isolated Finite State Machine ---
 
   private computeIdempotencyPayloadHash(params: {
     businessId: string;
@@ -656,10 +695,18 @@ class StorageEngine {
     }
 
     const currency = params.currency || 'GHS';
-    const env = params.environment || 'test';
+    const env: EnvironmentMode = params.environment === 'live' ? 'live' : 'test';
     const business = this.getBusiness(params.businessId);
     if (!business) {
       throw new Error(`Merchant with ID ${params.businessId} not found`);
+    }
+
+    if (business.verificationStatus === 'suspended' || business.verificationStatus === 'rejected') {
+      throw new BusinessPolicyError('This merchant account is suspended or rejected and cannot process payments.');
+    }
+
+    if (env === 'live' && !this.canBusinessAcceptLivePayments(business)) {
+      throw new BusinessPolicyError('Merchant account is pending KYC verification and cannot accept live real-money payments.');
     }
 
     const payloadHash = this.computeIdempotencyPayloadHash({
@@ -683,8 +730,14 @@ class StorageEngine {
       }
     }
 
+    const feeAmount = this.computeFeePesewas(roundedAmount);
+    const netAmount = Math.max(0, roundedAmount - feeAmount);
     const reference = generateTransactionReference();
     const id = crypto.randomUUID();
+
+    // Live transactions NEVER run on simulator provider (F-01)
+    const provider: Transaction['provider'] =
+      env === 'live' ? 'paystack' : (params.provider || (params.channel === 'card' ? 'paystack' : 'ghana_momo_simulator'));
 
     const transaction: Transaction = {
       id,
@@ -693,6 +746,8 @@ class StorageEngine {
       companyName: business.companyName,
       receiverName: business.receiverName,
       amount: roundedAmount,
+      feeAmount,
+      netAmount,
       currency,
       channel: params.channel,
       customerName: params.customerName?.trim(),
@@ -700,7 +755,7 @@ class StorageEngine {
       customerPhone: params.customerPhone?.trim(),
       status: 'CREATED',
       environment: env,
-      provider: params.provider || (params.channel === 'card' ? 'paystack' : 'ghana_momo_simulator'),
+      provider,
       idempotencyKey: params.idempotencyKey,
       idempotencyHash: payloadHash,
       createdAt: new Date().toISOString(),
@@ -708,15 +763,78 @@ class StorageEngine {
     };
 
     this.transactions.set(reference, transaction);
+    dbRepository.queuePersistTransaction(transaction);
 
     this.addAuditLog({
       actorType: 'customer',
       actorId: reference,
       action: 'TRANSACTION_INITIALIZED',
-      details: `Transaction ${reference} initiated for ${business.companyName} (${(roundedAmount / 100).toFixed(2)} ${currency}) via ${params.channel}.`,
+      details: `[${env.toUpperCase()}] Transaction ${reference} initiated for ${business.companyName} (${(roundedAmount / 100).toFixed(2)} ${currency}) via ${params.channel}.`,
     });
 
     return transaction;
+  }
+
+  private applyTransactionBalanceAndLedger(
+    tx: Transaction,
+    previousStatus: TransactionStatus,
+    skipQueuePersist = false
+  ): { feeAmount: number; netAmount: number; ledgerEntry?: JournalEntry } {
+    const feeAmount = tx.feeAmount ?? this.computeFeePesewas(tx.amount);
+    const netAmount = tx.netAmount ?? Math.max(0, tx.amount - feeAmount);
+    tx.feeAmount = feeAmount;
+    tx.netAmount = netAmount;
+
+    let ledgerEntry: JournalEntry | undefined;
+
+    if (tx.status === 'SUCCESSFUL' && previousStatus !== 'SUCCESSFUL') {
+      const business = this.getBusiness(tx.businessId);
+      if (business) {
+        if (tx.environment === 'live') {
+          if (!this.canBusinessAcceptLivePayments(business)) {
+            throw new BusinessPolicyError('Live transaction completion rejected: merchant is not verified for live mode.');
+          }
+          business.liveTotalVolume += tx.amount;
+          business.liveAvailableBalance += netAmount;
+          business.totalVolume = business.liveTotalVolume;
+          business.availableBalance = business.liveAvailableBalance;
+        } else {
+          // Test sandbox transaction NEVER touches liveAvailableBalance / availableBalance (F-01)
+          business.testTotalVolume += tx.amount;
+          business.testAvailableBalance += netAmount;
+        }
+        business.updatedAt = new Date().toISOString();
+        this.businesses.set(business.businessId, business);
+        if (!skipQueuePersist) {
+          dbRepository.queuePersistBusiness(business);
+        }
+      }
+
+      try {
+        ledgerEntry = financialLedger.recordPaymentCollection(
+          {
+            reference: tx.reference,
+            merchantId: tx.businessId,
+            grossAmount: tx.amount,
+            feeAmount,
+            currency: (tx.currency as 'GHS' | 'USD') || 'GHS',
+            environment: tx.environment,
+            description: `[${tx.environment.toUpperCase()}] Payment collection for ${tx.reference}`,
+          },
+          { skipQueuePersist }
+        );
+      } catch (ledgerErr) {
+        console.error('Ledger posting error for transaction:', tx.reference, ledgerErr);
+      }
+
+      const receiptSms = smsGateway.createPaymentReceiptSms(tx);
+      if (receiptSms) {
+        this.smsMessages.unshift(receiptSms);
+        dbRepository.queuePersistSmsMessage(receiptSms);
+      }
+    }
+
+    return { feeAmount, netAmount, ledgerEntry };
   }
 
   public updateTransactionStatus(
@@ -733,8 +851,6 @@ class StorageEngine {
     if (!tx) return undefined;
 
     const previousStatus = tx.status;
-
-    // Idempotent no-op if already in target status
     if (previousStatus === status) {
       return tx;
     }
@@ -755,44 +871,82 @@ class StorageEngine {
     if (extra?.riskAnalysis) tx.riskAnalysis = extra.riskAnalysis;
 
     this.transactions.set(reference, tx);
+    dbRepository.queuePersistTransaction(tx);
 
-    // Atomic credit + double-entry ledger post ONLY on first entry into SUCCESSFUL
-    if (status === 'SUCCESSFUL' && previousStatus !== 'SUCCESSFUL') {
-      const business = this.getBusiness(tx.businessId);
-      if (business) {
-        business.totalVolume += tx.amount;
-        business.availableBalance += tx.amount;
-        business.updatedAt = new Date().toISOString();
-        this.businesses.set(business.businessId, business);
-      }
+    this.applyTransactionBalanceAndLedger(tx, previousStatus, false);
 
-      try {
-        const feePct = (this.platformSettings.platformFeePercent || 1.5) / 100;
-        const capPesewas = Math.round((this.platformSettings.feeCapGHS || 25) * 100);
-        const feeAmount = Math.min(Math.round(tx.amount * feePct), capPesewas);
-        financialLedger.recordPaymentCollection({
-          reference: tx.reference,
-          merchantId: tx.businessId,
-          grossAmount: tx.amount,
-          feeAmount,
-          currency: (tx.currency as 'GHS' | 'USD') || 'GHS',
-          description: `Payment collection for ${tx.reference}`,
-        });
-      } catch (ledgerErr) {
-        console.error('Ledger posting error for transaction:', tx.reference, ledgerErr);
-      }
+    this.addAuditLog({
+      actorType: 'system',
+      actorId: reference,
+      action: `TRANSACTION_${status}`,
+      details: `[${tx.environment.toUpperCase()}] Transaction ${reference} transitioned ${previousStatus} -> ${status}. Amount: ${(tx.amount / 100).toFixed(2)} ${tx.currency}.`,
+    });
 
-      const receiptSms = smsGateway.createPaymentReceiptSms(tx);
-      if (receiptSms) {
-        this.smsMessages.unshift(receiptSms);
+    return tx;
+  }
+
+  /**
+   * Authoritative async atomic status transition backed by PostgreSQL SELECT ... FOR UPDATE row locking (F-01, F-03).
+   */
+  public async updateTransactionStatusAtomic(
+    reference: string,
+    status: TransactionStatus,
+    extra?: {
+      providerReference?: string;
+      errorMessage?: string;
+      riskScore?: number;
+      riskAnalysis?: Transaction['riskAnalysis'];
+    }
+  ): Promise<Transaction | undefined> {
+    const tx = this.transactions.get(reference);
+    if (!tx) return undefined;
+
+    const previousStatus = tx.status;
+    if (previousStatus === status) {
+      return tx;
+    }
+
+    const allowedNext = ALLOWED_TX_TRANSITIONS[previousStatus] || [];
+    if (!allowedNext.includes(status)) {
+      throw new InvalidStateTransitionError(
+        `Invalid transaction state transition from ${previousStatus} to ${status}`
+      );
+    }
+
+    // Prevent duplicate providerReference reuse across transactions
+    if (extra?.providerReference) {
+      for (const existing of this.transactions.values()) {
+        if (existing.reference !== reference && existing.providerReference === extra.providerReference) {
+          throw new Error('Duplicate provider transaction reference rejected.');
+        }
       }
+    }
+
+    tx.status = status;
+    tx.updatedAt = new Date().toISOString();
+    if (extra?.providerReference) tx.providerReference = extra.providerReference;
+    if (extra?.errorMessage) tx.errorMessage = extra.errorMessage;
+    if (extra?.riskScore !== undefined) tx.riskScore = extra.riskScore;
+    if (extra?.riskAnalysis) tx.riskAnalysis = extra.riskAnalysis;
+
+    const { feeAmount, netAmount, ledgerEntry } = this.applyTransactionBalanceAndLedger(tx, previousStatus, true);
+    this.transactions.set(reference, tx);
+
+    if (isCloudSqlConfigured()) {
+      await dbRepository.completeTransactionAtomic({
+        tx,
+        previousStatus,
+        feeAmount,
+        netAmount,
+        ledgerEntry,
+      });
     }
 
     this.addAuditLog({
       actorType: 'system',
       actorId: reference,
       action: `TRANSACTION_${status}`,
-      details: `Transaction ${reference} transitioned ${previousStatus} -> ${status}. Amount: ${(tx.amount / 100).toFixed(2)} ${tx.currency}.`,
+      details: `[${tx.environment.toUpperCase()}] Transaction ${reference} committed atomically (${previousStatus} -> ${status}).`,
     });
 
     return tx;
@@ -800,13 +954,28 @@ class StorageEngine {
 
   public markWebhookEventProcessed(eventKey: string): boolean {
     if (this.processedWebhookEvents.has(eventKey)) {
-      return false; // Duplicate replay detected
+      return false;
     }
     this.processedWebhookEvents.add(eventKey);
     if (this.processedWebhookEvents.size > 10000) {
       const first = this.processedWebhookEvents.values().next().value;
       if (first) this.processedWebhookEvents.delete(first);
     }
+    return true;
+  }
+
+  public async consumeWebhookEventDurable(eventKey: string, provider: string, reference?: string): Promise<boolean> {
+    if (this.processedWebhookEvents.has(eventKey)) {
+      return false;
+    }
+    if (isCloudSqlConfigured()) {
+      const fresh = await dbRepository.consumeWebhookEventAtomic(eventKey, provider, reference);
+      if (!fresh) {
+        this.processedWebhookEvents.add(eventKey);
+        return false;
+      }
+    }
+    this.processedWebhookEvents.add(eventKey);
     return true;
   }
 
@@ -866,7 +1035,6 @@ class StorageEngine {
     const id = crypto.randomUUID();
     const passwordHash = await hashPassword(input.password);
 
-    // Create a dedicated tenant-isolated sandbox/merchant entity for this developer app
     const devBizId = generateBusinessId();
     const devBusiness: Business = {
       id: crypto.randomUUID(),
@@ -886,6 +1054,14 @@ class StorageEngine {
       description: `API Merchant account for ${input.appName.trim()}`,
       verificationStatus: 'pending',
       isLiveEnabled: false,
+      payoutEnabled: false,
+      kycTier: 1,
+      liveTotalVolume: 0,
+      liveAvailableBalance: 0,
+      livePendingBalance: 0,
+      testTotalVolume: 0,
+      testAvailableBalance: 0,
+      testPendingBalance: 0,
       totalVolume: 0,
       availableBalance: 0,
       pendingBalance: 0,
@@ -896,6 +1072,7 @@ class StorageEngine {
       updatedAt: new Date().toISOString(),
     };
     this.businesses.set(devBizId, devBusiness);
+    dbRepository.queuePersistBusiness(devBusiness);
 
     const developer: DeveloperAccount = {
       id,
@@ -912,8 +1089,8 @@ class StorageEngine {
     };
 
     this.developerAccounts.set(id, developer);
+    dbRepository.queuePersistDeveloper(developer);
 
-    // Provision initial test API key (rawSecretKey returned ONLY here, never persisted in plaintext!)
     const keyData = generateApiKeyString('test');
     const apiKey: ApiKey = {
       id: crypto.randomUUID(),
@@ -929,9 +1106,11 @@ class StorageEngine {
     };
 
     this.apiKeys.set(apiKey.id, apiKey);
+    dbRepository.queuePersistApiKey(apiKey);
 
     const sms = smsGateway.createDeveloperRegistrationSms(developer, input.phone);
     this.smsMessages.unshift(sms);
+    dbRepository.queuePersistSmsMessage(sms);
 
     this.addAuditLog({
       actorType: 'developer',
@@ -980,19 +1159,83 @@ class StorageEngine {
     return undefined;
   }
 
-  // --- Administrator Authentication, First-Run Claim & Settings ---
-
-  public isAdminBootstrapRequired(): boolean {
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    if (envPasscode) {
-      return false; // Configured externally via server secrets
+  public async resetDeveloperPassword(email: string, newPassword: string): Promise<{ success: boolean; developer?: DeveloperAccount; error?: string }> {
+    const dev = this.getDeveloperByEmail(email);
+    if (!dev) {
+      return { success: false, error: 'Developer account not found.' };
     }
-    return !this.adminUser.passwordClaimed && !this.adminUser.passwordHash;
+    const strength = validatePasswordStrength(newPassword);
+    if (!strength.valid) {
+      return { success: false, error: strength.reason || 'Password does not meet security requirements.' };
+    }
+    const hash = await hashPassword(newPassword);
+    dev.passwordHash = hash;
+    this.developerAccounts.set(dev.id, dev);
+    dbRepository.queuePersistDeveloper(dev);
+
+    if (dev.linkedBusinessId) {
+      const linked = this.getBusiness(dev.linkedBusinessId);
+      if (linked) {
+        linked.passwordHash = hash;
+        linked.updatedAt = new Date().toISOString();
+        this.businesses.set(linked.businessId, linked);
+        dbRepository.queuePersistBusiness(linked);
+      }
+    }
+
+    this.addAuditLog({
+      actorType: 'developer',
+      actorId: dev.email,
+      action: 'DEVELOPER_PASSWORD_RESET',
+      details: `Developer password reset completed for ${dev.email}.`,
+    });
+
+    return { success: true, developer: dev };
   }
 
-  public async claimAdminAccount(email: string, password: string, name?: string): Promise<{ success: boolean; admin?: AdminUser; error?: string }> {
+  // --- Administrator Authentication, Secure Bootstrap & RBAC (F-02, F-08) ---
+
+  public isAdminBootstrapRequired(): boolean {
+    return this.adminAccounts.size === 0;
+  }
+
+  public getAdminByEmail(email: string): PersistedAdminRecord | undefined {
+    return this.adminAccounts.get(email.trim().toLowerCase());
+  }
+
+  public getAdminById(adminId: string): PersistedAdminRecord | undefined {
+    for (const admin of this.adminAccounts.values()) {
+      if (admin.id === adminId) return admin;
+    }
+    return undefined;
+  }
+
+  public getAllAdmins(): AdminUser[] {
+    return Array.from(this.adminAccounts.values()).map(({ passwordHash: _p, passwordClaimed: _c, ...pub }) => pub);
+  }
+
+  public async claimAdminAccount(
+    email: string,
+    password: string,
+    name?: string,
+    bootstrapToken?: string
+  ): Promise<{ success: boolean; admin?: AdminUser; error?: string }> {
     if (!this.isAdminBootstrapRequired()) {
-      return { success: false, error: 'Administrator account is already claimed or configured via server environment.' };
+      return { success: false, error: 'Administrator account has already been claimed.' };
+    }
+
+    if (process.env.NODE_ENV === 'production' && !bootstrapToken?.trim()) {
+      return {
+        success: false,
+        error: 'Production administrator bootstrap requires a valid ADMIN_BOOTSTRAP_TOKEN.',
+      };
+    }
+
+    if (!bootstrapToken?.trim()) {
+      return {
+        success: false,
+        error: 'Administrator bootstrap token is required to initialize the root admin.',
+      };
     }
 
     const cleanEmail = (email || '').trim().toLowerCase();
@@ -1005,31 +1248,80 @@ class StorageEngine {
       return { success: false, error: strength.reason || 'Password does not meet complexity requirements.' };
     }
 
-    this.adminUser.email = cleanEmail;
-    if (name && name.trim()) {
-      this.adminUser.name = name.trim();
+    const adminRecord: PersistedAdminRecord = {
+      id: `admin_${crypto.randomBytes(8).toString('hex')}`,
+      email: cleanEmail,
+      name: (name && name.trim()) || 'Platform Super Administrator',
+      role: 'super_admin',
+      passwordHash: await hashPassword(password),
+      passwordClaimed: true,
+      mustEnrollMfa: true,
+      lastLoginAt: new Date().toISOString(),
+    };
+
+    const claimResult = await dbRepository.claimAdminBootstrapAtomic({
+      admin: adminRecord,
+      bootstrapToken,
+    });
+    if (!claimResult.ok) {
+      return { success: false, error: claimResult.error || 'Bootstrap claim failed.' };
     }
-    this.adminUser.passwordHash = await hashPassword(password);
-    this.adminUser.passwordClaimed = true;
-    this.adminUser.lastLoginAt = new Date().toISOString();
+
+    this.adminAccounts.set(cleanEmail, adminRecord);
 
     this.addAuditLog({
       actorType: 'admin',
-      actorId: this.adminUser.email,
+      actorId: adminRecord.email,
       action: 'ADMIN_ACCOUNT_CLAIMED',
-      details: `First-run administrator access claimed by ${this.adminUser.email}.`,
+      details: `First-run administrator claimed by ${adminRecord.email} using single-use bootstrap token.`,
     });
 
-    return {
-      success: true,
-      admin: {
-        id: this.adminUser.id,
-        email: this.adminUser.email,
-        name: this.adminUser.name,
-        role: this.adminUser.role,
-        lastLoginAt: this.adminUser.lastLoginAt,
-      },
+    const { passwordHash: _p, passwordClaimed: _c, ...publicAdmin } = adminRecord;
+    return { success: true, admin: publicAdmin };
+  }
+
+  public async provisionAdditionalAdmin(params: {
+    email: string;
+    password: string;
+    name: string;
+    role: AdminUser['role'];
+    createdByAdminId: string;
+  }): Promise<{ success: boolean; admin?: AdminUser; error?: string }> {
+    const cleanEmail = (params.email || '').trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return { success: false, error: 'Valid admin email required.' };
+    }
+    if (this.adminAccounts.has(cleanEmail)) {
+      return { success: false, error: 'An administrator with this email already exists.' };
+    }
+    const strength = validatePasswordStrength(params.password);
+    if (!strength.valid) {
+      return { success: false, error: strength.reason || 'Password too weak.' };
+    }
+
+    const record: PersistedAdminRecord = {
+      id: `admin_${crypto.randomBytes(8).toString('hex')}`,
+      email: cleanEmail,
+      name: params.name.trim(),
+      role: params.role || 'operations_admin',
+      passwordHash: await hashPassword(params.password),
+      passwordClaimed: true,
+      mustEnrollMfa: true,
+      lastLoginAt: new Date().toISOString(),
     };
+
+    this.adminAccounts.set(cleanEmail, record);
+    dbRepository.queuePersistAdminCredentials(record);
+
+    this.addAuditLog({
+      actorType: 'admin',
+      actorId: params.createdByAdminId,
+      action: 'ADMIN_USER_PROVISIONED',
+      details: `New ${record.role} admin provisioned: ${record.email}.`,
+    });
+
+    const { passwordHash: _p, passwordClaimed: _c, ...pub } = record;
+    return { success: true, admin: pub };
   }
 
   public async loginAdmin(email: string, password: string): Promise<{ success: boolean; admin?: AdminUser; error?: string }> {
@@ -1038,50 +1330,50 @@ class StorageEngine {
     }
 
     const cleanEmail = (email || '').trim().toLowerCase();
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-
-    let isValid = false;
-    if (envPasscode) {
-      // Env-configured ADMIN_PASSCODE always works (with default or claimed email)
-      const emailOk = cleanEmail === this.adminUser.email.toLowerCase() || cleanEmail === 'admin@easytranz.internal';
-      isValid = emailOk && safeStringEqual(password, envPasscode);
+    const record = this.adminAccounts.get(cleanEmail);
+    if (!record || !record.passwordHash) {
+      return { success: false, error: 'Invalid administrator credentials.' };
     }
 
-    if (!isValid && cleanEmail === this.adminUser.email.toLowerCase() && this.adminUser.passwordHash) {
-      isValid = await verifyPassword(password, this.adminUser.passwordHash);
-    }
-
+    const isValid = await verifyPassword(password, record.passwordHash);
     if (!isValid) {
       return { success: false, error: 'Invalid administrator credentials.' };
     }
 
-    this.adminUser.lastLoginAt = new Date().toISOString();
+    record.lastLoginAt = new Date().toISOString();
+    record.mustEnrollMfa = !mfaService.isMfaEnabled(record.id);
+    dbRepository.queuePersistAdminCredentials(record);
 
     this.addAuditLog({
       actorType: 'admin',
-      actorId: this.adminUser.email,
+      actorId: record.email,
       action: 'ADMIN_LOGIN_SUCCESS',
-      details: 'Administrator authenticated to management console.',
+      details: `Administrator ${record.email} (${record.role}) authenticated.`,
     });
 
-    return {
-      success: true,
-      admin: {
-        id: this.adminUser.id,
-        email: this.adminUser.email,
-        name: this.adminUser.name,
-        role: this.adminUser.role,
-        lastLoginAt: this.adminUser.lastLoginAt,
-      },
-    };
+    const { passwordHash: _p, passwordClaimed: _c, ...pub } = record;
+    return { success: true, admin: pub };
   }
 
-  public async changeAdminPassword(currentPass: string, newPass: string): Promise<{ success: boolean; error?: string }> {
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const matchesEnv = Boolean(envPasscode && safeStringEqual(currentPass, envPasscode));
-    const matchesHash = this.adminUser.passwordHash ? await verifyPassword(currentPass, this.adminUser.passwordHash) : false;
+  public markAdminMfaEnrolled(adminId: string): void {
+    const admin = this.getAdminById(adminId);
+    if (!admin) return;
+    admin.mustEnrollMfa = false;
+    dbRepository.queuePersistAdminCredentials(admin);
+  }
 
-    if (!matchesEnv && !matchesHash) {
+  public async changeAdminPassword(
+    adminId: string,
+    currentPass: string,
+    newPass: string
+  ): Promise<{ success: boolean; error?: string }> {
+    const admin = this.getAdminById(adminId);
+    if (!admin) {
+      return { success: false, error: 'Administrator account not found.' };
+    }
+
+    const matchesHash = admin.passwordHash ? await verifyPassword(currentPass, admin.passwordHash) : false;
+    if (!matchesHash) {
       return { success: false, error: 'Current password verification failed.' };
     }
 
@@ -1090,14 +1382,15 @@ class StorageEngine {
       return { success: false, error: strength.reason || 'New password does not meet strength requirements.' };
     }
 
-    this.adminUser.passwordHash = await hashPassword(newPass);
-    this.adminUser.passwordClaimed = true;
+    admin.passwordHash = await hashPassword(newPass);
+    admin.passwordClaimed = true;
+    dbRepository.queuePersistAdminCredentials(admin);
 
     this.addAuditLog({
       actorType: 'admin',
-      actorId: this.adminUser.email,
+      actorId: admin.email,
       action: 'ADMIN_PASSWORD_CHANGED',
-      details: 'Administrator account password rotated.',
+      details: `Administrator password rotated for ${admin.email}.`,
     });
 
     return { success: true };
@@ -1108,7 +1401,6 @@ class StorageEngine {
   }
 
   public updatePlatformSettings(newSettings: Partial<PlatformSettings>, actor: string): PlatformSettings {
-    // Allowlisted updates with range clamping (prevents mass assignment / prototype pollution)
     if (typeof newSettings.maintenanceMode === 'boolean') {
       this.platformSettings.maintenanceMode = newSettings.maintenanceMode;
     }
@@ -1133,6 +1425,8 @@ class StorageEngine {
     if (typeof newSettings.maxSingleTxLimitGHS === 'number' && Number.isFinite(newSettings.maxSingleTxLimitGHS)) {
       this.platformSettings.maxSingleTxLimitGHS = Math.min(500000, Math.max(100, newSettings.maxSingleTxLimitGHS));
     }
+
+    dbRepository.queuePersistPlatformSettings(this.platformSettings);
 
     this.addAuditLog({
       actorType: 'admin',
@@ -1167,6 +1461,16 @@ class StorageEngine {
     scopes?: string[];
     ipWhitelist?: string[];
   }): { apiKey: ApiKey; rawSecretKey: string } {
+    const developer = this.getDeveloper(params.developerId);
+    if (params.environment === 'live' && developer?.linkedBusinessId) {
+      const linkedBiz = this.getBusiness(developer.linkedBusinessId);
+      if (!linkedBiz || !this.canBusinessAcceptLivePayments(linkedBiz)) {
+        throw new BusinessPolicyError(
+          'Live API keys cannot be generated until the linked merchant business is KYC verified and live-enabled.'
+        );
+      }
+    }
+
     const keyData = generateApiKeyString(params.environment);
     const apiKey: ApiKey = {
       id: crypto.randomUUID(),
@@ -1183,12 +1487,13 @@ class StorageEngine {
     };
 
     this.apiKeys.set(apiKey.id, apiKey);
+    dbRepository.queuePersistApiKey(apiKey);
 
     this.addAuditLog({
       actorType: 'developer',
       actorId: params.developerId,
       action: 'API_KEY_CREATED',
-      details: `New ${params.environment} API key "${apiKey.name}" (${apiKey.maskedKey}) generated with scopes: ${(apiKey.scopes || []).join(', ')}.`,
+      details: `New ${params.environment} API key "${apiKey.name}" (${apiKey.maskedKey}) generated.`,
     });
 
     return { apiKey, rawSecretKey: keyData.raw };
@@ -1199,6 +1504,7 @@ class StorageEngine {
     if (!key) return false;
     key.status = 'revoked';
     this.apiKeys.set(keyId, key);
+    dbRepository.queuePersistApiKey(key);
 
     this.addAuditLog({
       actorType: 'developer',
@@ -1215,7 +1521,11 @@ class StorageEngine {
     const candidateHash = hashApiKey(rawKey.trim());
     for (const key of this.apiKeys.values()) {
       if (key.status === 'active' && safeStringEqual(key.keyHash, candidateHash)) {
+        const prevUsed = key.lastUsedAt ? new Date(key.lastUsedAt).getTime() : 0;
         key.lastUsedAt = new Date().toISOString();
+        if (Date.now() - prevUsed > 60_000) {
+          dbRepository.queuePersistApiKey(key);
+        }
         const developer = this.developerAccounts.get(key.developerId);
         return { valid: true, apiKey: key, developer };
       }
@@ -1244,6 +1554,7 @@ class StorageEngine {
     };
 
     this.webhooks.set(id, endpoint);
+    dbRepository.queuePersistWebhookEndpoint(endpoint);
     return endpoint;
   }
 
@@ -1260,6 +1571,7 @@ class StorageEngine {
     if (this.webhookDeliveries.length > 100) {
       this.webhookDeliveries.pop();
     }
+    dbRepository.queuePersistWebhookDelivery(delivery);
   }
 
   public getWebhookDeliveries(endpointId?: string, ownerId?: string): WebhookDelivery[] {
@@ -1274,7 +1586,122 @@ class StorageEngine {
     return list;
   }
 
-  // --- Settlements & Refunds ---
+  // --- Settlements (Strictly LIVE Balances Only) & Refunds ---
+
+  public async requestSettlementAtomic(params: {
+    businessId: string;
+    amount: number;
+    destinationAccount: string;
+    type: 'momo' | 'bank';
+    initiatorActorId?: string;
+    idempotencyKey?: string;
+    providerTransferCode?: string;
+  }): Promise<Settlement> {
+    const roundedAmount = Math.round(Number(params.amount));
+    if (!Number.isFinite(roundedAmount) || !Number.isInteger(roundedAmount) || roundedAmount < 100) {
+      throw new Error('Settlement amount must be a positive integer of at least 100 pesewas (GH₵1.00).');
+    }
+
+    if (params.type !== 'momo' && params.type !== 'bank') {
+      throw new Error('Invalid payout destination type.');
+    }
+
+    if (params.idempotencyKey) {
+      const existing = this.settlements.find(
+        (s) => s.businessId === params.businessId && s.idempotencyKey === params.idempotencyKey
+      );
+      if (existing) return existing;
+    }
+
+    const business = this.getBusiness(params.businessId);
+    if (!business) throw new Error('Business not found');
+
+    if (business.verificationStatus !== 'verified' || !business.isLiveEnabled || !business.payoutEnabled) {
+      throw new BusinessPolicyError('Live real-money payouts are restricted until merchant KYC verification and payout activation are complete.');
+    }
+
+    // Strictly evaluate against LIVE wallet balance — TEST sandbox balance is NEVER withdrawable (F-01)
+    if (business.liveAvailableBalance < roundedAmount) {
+      throw new Error('Insufficient live available balance. Test sandbox funds cannot be settled.');
+    }
+
+    const settlementId = crypto.randomUUID();
+    const isHighValue = roundedAmount >= 1000000;
+
+    let dualAuthReqId: string | undefined;
+    let ledgerEntry: JournalEntry | undefined;
+
+    if (isHighValue) {
+      const req = dualAuthManager.createRequest({
+        actionType: 'SETTLEMENT_OVER_THRESHOLD',
+        title: `High-Value Settlement: GH₵${(roundedAmount / 100).toFixed(2)}`,
+        description: `Merchant ${business.companyName} (${business.businessId}) requested payout of GH₵${(roundedAmount / 100).toFixed(2)} to ${maskSensitiveValue(params.destinationAccount, 4, 3)}`,
+        initiatorId: params.initiatorActorId || business.businessId,
+        initiatorName: business.ownerName,
+        initiatorEmail: business.email,
+        payload: {
+          settlementId,
+          businessId: params.businessId,
+          amount: roundedAmount,
+          destinationAccount: params.destinationAccount,
+          type: params.type,
+        },
+      });
+      dualAuthReqId = req.id;
+    } else {
+      ledgerEntry = financialLedger.recordSettlementPayout(
+        {
+          settlementReference: `SETTLE-${settlementId.slice(0, 8).toUpperCase()}`,
+          merchantId: business.businessId,
+          amount: roundedAmount,
+          currency: 'GHS',
+          environment: 'live',
+          description: `[LIVE] Settlement payout (${params.type})`,
+        },
+        { skipQueuePersist: true }
+      );
+    }
+
+    const settlement: Settlement = {
+      id: settlementId,
+      businessId: params.businessId,
+      amount: roundedAmount,
+      currency: 'GHS',
+      environment: 'live',
+      destinationAccount: params.destinationAccount,
+      destinationType: params.type,
+      status: isHighValue ? 'pending' : 'processed',
+      idempotencyKey: params.idempotencyKey,
+      providerTransferCode: params.providerTransferCode,
+      requiresDualAuth: isHighValue,
+      dualAuthRequestId: dualAuthReqId,
+      processedAt: isHighValue ? undefined : new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+    };
+
+    if (isCloudSqlConfigured()) {
+      await dbRepository.createSettlementAtomic({ settlement, ledgerEntry });
+    } else if (ledgerEntry) {
+      dbRepository.queuePersistLedgerEntry(ledgerEntry);
+    }
+
+    business.liveAvailableBalance -= roundedAmount;
+    business.livePendingBalance += roundedAmount;
+    business.availableBalance = business.liveAvailableBalance;
+    business.pendingBalance = business.livePendingBalance;
+    this.businesses.set(business.businessId, business);
+
+    this.settlements.unshift(settlement);
+
+    this.addAuditLog({
+      actorType: 'merchant',
+      actorId: params.businessId,
+      action: isHighValue ? 'SETTLEMENT_REQUIRES_DUAL_AUTH' : 'SETTLEMENT_PROCESSED',
+      details: `[LIVE] Settlement of ${(roundedAmount / 100).toFixed(2)} GHS requested (${params.type}). ${isHighValue ? 'Dual Auth required (>= GH₵10,000).' : 'Dispatched to payout network.'}`,
+    });
+
+    return settlement;
+  }
 
   public requestSettlement(
     businessId: string,
@@ -1287,17 +1714,23 @@ class StorageEngine {
     if (!Number.isFinite(roundedAmount) || !Number.isInteger(roundedAmount) || roundedAmount < 100) {
       throw new Error('Settlement amount must be a positive integer of at least 100 pesewas (GH₵1.00).');
     }
-
     if (type !== 'momo' && type !== 'bank') {
       throw new Error('Invalid payout destination type.');
     }
-
     const business = this.getBusiness(businessId);
     if (!business) throw new Error('Business not found');
-    if (business.availableBalance < roundedAmount) throw new Error('Insufficient balance');
+    if (business.verificationStatus !== 'verified' || !business.isLiveEnabled || !business.payoutEnabled) {
+      throw new BusinessPolicyError('Live real-money payouts are restricted until merchant KYC verification and payout activation are complete.');
+    }
+    if (business.liveAvailableBalance < roundedAmount) {
+      throw new Error('Insufficient live balance');
+    }
 
-    business.availableBalance -= roundedAmount;
-    business.pendingBalance += roundedAmount;
+    business.liveAvailableBalance -= roundedAmount;
+    business.livePendingBalance += roundedAmount;
+    business.availableBalance = business.liveAvailableBalance;
+    business.pendingBalance = business.livePendingBalance;
+    dbRepository.queuePersistBusiness(business);
 
     const settlementId = crypto.randomUUID();
     const isHighValue = roundedAmount >= 1000000;
@@ -1307,17 +1740,11 @@ class StorageEngine {
       const req = dualAuthManager.createRequest({
         actionType: 'SETTLEMENT_OVER_THRESHOLD',
         title: `High-Value Settlement: GH₵${(roundedAmount / 100).toFixed(2)}`,
-        description: `Merchant ${business.companyName} (${business.businessId}) requested payout of GH₵${(roundedAmount / 100).toFixed(2)} to ${maskSensitiveValue(destinationAccount, 4, 3)}`,
+        description: `Merchant ${business.companyName} (${business.businessId}) requested payout of GH₵${(roundedAmount / 100).toFixed(2)}`,
         initiatorId: initiatorActorId || business.businessId,
         initiatorName: business.ownerName,
         initiatorEmail: business.email,
-        payload: {
-          settlementId,
-          businessId,
-          amount: roundedAmount,
-          destinationAccount,
-          type,
-        },
+        payload: { settlementId, businessId, amount: roundedAmount, destinationAccount, type },
       });
       dualAuthReqId = req.id;
     } else {
@@ -1326,7 +1753,8 @@ class StorageEngine {
         merchantId: business.businessId,
         amount: roundedAmount,
         currency: 'GHS',
-        description: `Settlement payout (${type})`,
+        environment: 'live',
+        description: `[LIVE] Settlement payout (${type})`,
       });
     }
 
@@ -1335,6 +1763,7 @@ class StorageEngine {
       businessId,
       amount: roundedAmount,
       currency: 'GHS',
+      environment: 'live',
       destinationAccount,
       destinationType: type,
       status: isHighValue ? 'pending' : 'processed',
@@ -1345,14 +1774,7 @@ class StorageEngine {
     };
 
     this.settlements.unshift(settlement);
-
-    this.addAuditLog({
-      actorType: 'merchant',
-      actorId: businessId,
-      action: isHighValue ? 'SETTLEMENT_REQUIRES_DUAL_AUTH' : 'SETTLEMENT_PROCESSED',
-      details: `Settlement of ${(roundedAmount / 100).toFixed(2)} GHS requested (${type}). ${isHighValue ? 'Dual Authorization required (>= GH₵10,000).' : 'Dispatched to payout network.'}`,
-    });
-
+    dbRepository.queuePersistSettlement(settlement);
     return settlement;
   }
 
@@ -1363,10 +1785,13 @@ class StorageEngine {
     s.status = 'processed';
     s.approverName = approverName;
     s.processedAt = new Date().toISOString();
+    dbRepository.queuePersistSettlement(s);
 
     const business = this.getBusiness(s.businessId);
     if (business) {
-      business.pendingBalance = Math.max(0, business.pendingBalance - s.amount);
+      business.livePendingBalance = Math.max(0, business.livePendingBalance - s.amount);
+      business.pendingBalance = business.livePendingBalance;
+      dbRepository.queuePersistBusiness(business);
     }
 
     financialLedger.recordSettlementPayout({
@@ -1374,14 +1799,15 @@ class StorageEngine {
       merchantId: s.businessId,
       amount: s.amount,
       currency: 'GHS',
-      description: `Dual-authorized settlement payout approved by ${approverName}`,
+      environment: 'live',
+      description: `Dual-authorized live settlement payout approved by ${approverName}`,
     });
 
     this.addAuditLog({
       actorType: 'admin',
       actorId: approverName,
       action: 'SETTLEMENT_DUAL_APPROVED',
-      details: `Settlement ${s.id} for GH₵${(s.amount / 100).toFixed(2)} approved and recorded in ledger.`,
+      details: `[LIVE] Settlement ${s.id} for GH₵${(s.amount / 100).toFixed(2)} approved.`,
     });
 
     return s;
@@ -1423,13 +1849,14 @@ class StorageEngine {
     };
 
     this.refunds.unshift(refund);
+    dbRepository.queuePersistRefund(refund);
     this.updateTransactionStatus(tx.reference, 'REFUND_PENDING');
 
     this.addAuditLog({
       actorType: 'merchant',
       actorId: tx.businessId,
       action: 'REFUND_REQUESTED',
-      details: `Refund of ${(tx.amount / 100).toFixed(2)} GHS requested for ${tx.reference}.`,
+      details: `[${tx.environment.toUpperCase()}] Refund of ${(tx.amount / 100).toFixed(2)} GHS requested for ${tx.reference}.`,
     });
 
     return refund;
@@ -1442,7 +1869,7 @@ class StorageEngine {
     return this.refunds;
   }
 
-  public approveRefund(refundId: string, adminActorId = 'admin_console'): Refund {
+  public approveRefund(refundId: string, adminActorId = 'admin_console', providerRefundId?: string): Refund {
     const refund = this.refunds.find((r) => r.id === refundId);
     if (!refund) throw new Error('Refund not found');
     if (refund.status === 'processed') throw new Error('Refund already processed');
@@ -1450,19 +1877,28 @@ class StorageEngine {
     const tx = this.getTransaction(refund.transactionReference);
     if (!tx) throw new Error('Original transaction not found');
 
+    const feeAmount = tx.feeAmount ?? this.computeFeePesewas(refund.amount);
+    const netAmount = Math.max(0, refund.amount - feeAmount);
+
     const business = this.getBusiness(tx.businessId);
     if (business) {
-      business.availableBalance = Math.max(0, business.availableBalance - refund.amount);
-      business.totalVolume = Math.max(0, business.totalVolume - refund.amount);
+      if (tx.environment === 'live') {
+        business.liveAvailableBalance = Math.max(0, business.liveAvailableBalance - netAmount);
+        business.liveTotalVolume = Math.max(0, business.liveTotalVolume - refund.amount);
+        business.availableBalance = business.liveAvailableBalance;
+        business.totalVolume = business.liveTotalVolume;
+      } else {
+        business.testAvailableBalance = Math.max(0, business.testAvailableBalance - netAmount);
+        business.testTotalVolume = Math.max(0, business.testTotalVolume - refund.amount);
+      }
       this.businesses.set(business.businessId, business);
+      dbRepository.queuePersistBusiness(business);
     }
 
     refund.status = 'processed';
+    dbRepository.queuePersistRefund({ ...refund, providerRefundId });
     this.updateTransactionStatus(tx.reference, 'REFUNDED');
 
-    const feePct = (this.platformSettings.platformFeePercent || 1.5) / 100;
-    const capPesewas = Math.round((this.platformSettings.feeCapGHS || 25) * 100);
-    const feeAmount = Math.min(Math.round(refund.amount * feePct), capPesewas);
     try {
       financialLedger.recordRefundReversal({
         originalEntryId: tx.reference,
@@ -1471,6 +1907,7 @@ class StorageEngine {
         grossAmount: refund.amount,
         feeAmount,
         currency: (tx.currency as 'GHS' | 'USD') || 'GHS',
+        environment: tx.environment,
         reason: refund.reason,
       });
     } catch (err) {
@@ -1481,7 +1918,7 @@ class StorageEngine {
       actorType: 'admin',
       actorId: adminActorId,
       action: 'REFUND_COMPLETED',
-      details: `Refund of ${(refund.amount / 100).toFixed(2)} GHS completed for ${tx.reference}.`,
+      details: `[${tx.environment.toUpperCase()}] Refund of ${(refund.amount / 100).toFixed(2)} GHS completed for ${tx.reference}.`,
     });
 
     return refund;
@@ -1499,6 +1936,15 @@ class StorageEngine {
     if (this.auditLogs.length > 500) {
       this.auditLogs.pop();
     }
+    dbRepository.queuePersistAuditLog(log);
+  }
+
+  public addSmsMessage(sms: SmsMessage & { externalId?: string }) {
+    this.smsMessages.unshift(sms);
+    if (this.smsMessages.length > 200) {
+      this.smsMessages.pop();
+    }
+    dbRepository.queuePersistSmsMessage(sms);
   }
 
   public getAuditLogs(actorId?: string): AuditLog[] {
@@ -1510,25 +1956,131 @@ class StorageEngine {
 
   public getPlatformStats() {
     const allTxs = Array.from(this.transactions.values());
-    const successfulTxs = allTxs.filter((t) => t.status === 'SUCCESSFUL');
-    const totalVolume = successfulTxs.reduce((acc, curr) => acc + curr.amount, 0);
+    const successfulLiveTxs = allTxs.filter((t) => t.status === 'SUCCESSFUL' && t.environment === 'live');
+    const successfulTestTxs = allTxs.filter((t) => t.status === 'SUCCESSFUL' && t.environment === 'test');
+    const liveVolume = successfulLiveTxs.reduce((acc, curr) => acc + curr.amount, 0);
+    const testVolume = successfulTestTxs.reduce((acc, curr) => acc + curr.amount, 0);
 
     return {
       totalBusinesses: this.businesses.size,
       verifiedBusinesses: Array.from(this.businesses.values()).filter((b) => b.verificationStatus === 'verified').length,
+      liveEnabledBusinesses: Array.from(this.businesses.values()).filter((b) => this.canBusinessAcceptLivePayments(b)).length,
       pendingBusinesses: Array.from(this.businesses.values()).filter((b) => b.verificationStatus === 'pending').length,
       totalDevelopers: this.developerAccounts.size,
       totalTransactions: allTxs.length,
-      successfulTransactions: successfulTxs.length,
+      successfulTransactions: successfulLiveTxs.length + successfulTestTxs.length,
+      successfulLiveTransactions: successfulLiveTxs.length,
+      successfulTestTransactions: successfulTestTxs.length,
       failedTransactions: allTxs.filter((t) => t.status === 'FAILED').length,
       pendingTransactions: allTxs.filter((t) => t.status === 'PENDING' || t.status === 'PROCESSING').length,
-      totalVolumePesewas: totalVolume,
-      totalVolumeGHS: (totalVolume / 100).toFixed(2),
+      totalVolumePesewas: liveVolume,
+      liveVolumePesewas: liveVolume,
+      testVolumePesewas: testVolume,
+      totalVolumeGHS: (liveVolume / 100).toFixed(2),
+      testVolumeGHS: (testVolume / 100).toFixed(2),
     };
   }
 
   public getAdminStats() {
     return this.getPlatformStats();
+  }
+
+  public hydrateFromDbState(state: HydratedSystemState): void {
+    if (state.businesses.length > 0) {
+      this.businesses.clear();
+      for (const b of state.businesses) {
+        this.businesses.set(b.businessId, b);
+      }
+    } else if (process.env.NODE_ENV !== 'production') {
+      for (const b of this.businesses.values()) {
+        dbRepository.queuePersistBusiness(b);
+      }
+    }
+
+    if (state.transactions.length > 0) {
+      this.transactions.clear();
+      for (const tx of state.transactions) {
+        this.transactions.set(tx.reference, tx);
+      }
+    } else if (process.env.NODE_ENV !== 'production') {
+      for (const tx of this.transactions.values()) {
+        dbRepository.queuePersistTransaction(tx);
+      }
+    }
+
+    if (state.developers.length > 0) {
+      this.developerAccounts.clear();
+      for (const d of state.developers) {
+        this.developerAccounts.set(d.id, d);
+      }
+    } else if (process.env.NODE_ENV !== 'production') {
+      for (const d of this.developerAccounts.values()) {
+        dbRepository.queuePersistDeveloper(d);
+      }
+    }
+
+    if (state.apiKeys.length > 0) {
+      this.apiKeys.clear();
+      for (const k of state.apiKeys) {
+        this.apiKeys.set(k.id, k);
+      }
+    }
+
+    if (state.webhookEndpoints.length > 0) {
+      this.webhooks.clear();
+      for (const ep of state.webhookEndpoints) {
+        this.webhooks.set(ep.id, ep);
+      }
+    }
+
+    if (state.webhookDeliveries.length > 0) {
+      this.webhookDeliveries = state.webhookDeliveries;
+    }
+
+    if (state.settlements.length > 0) {
+      this.settlements = state.settlements;
+    }
+
+    if (state.refunds.length > 0) {
+      this.refunds = state.refunds;
+    }
+
+    if (state.auditLogs.length > 0) {
+      this.auditLogs = state.auditLogs;
+    } else if (process.env.NODE_ENV !== 'production') {
+      for (const a of this.auditLogs) {
+        dbRepository.queuePersistAuditLog(a);
+      }
+    }
+
+    if (state.smsMessages.length > 0) {
+      this.smsMessages = state.smsMessages;
+    } else if (process.env.NODE_ENV !== 'production') {
+      for (const s of this.smsMessages) {
+        dbRepository.queuePersistSmsMessage(s);
+      }
+    }
+
+    if (state.adminAccounts.length > 0) {
+      this.adminAccounts.clear();
+      for (const a of state.adminAccounts) {
+        this.adminAccounts.set(a.email.toLowerCase(), a);
+      }
+    }
+
+    if (state.platformSettings) {
+      this.platformSettings = { ...this.platformSettings, ...state.platformSettings };
+    } else {
+      dbRepository.queuePersistPlatformSettings(this.platformSettings);
+    }
+
+    if (state.ledgerEntries.length > 0) {
+      financialLedger.hydrateFromDb(state.ledgerEntries);
+    } else if (process.env.NODE_ENV !== 'production') {
+      for (const entry of financialLedger.getAllEntries()) {
+        dbRepository.queuePersistLedgerEntry(entry);
+      }
+    }
   }
 }
 

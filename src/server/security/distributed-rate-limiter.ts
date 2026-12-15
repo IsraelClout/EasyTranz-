@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { getSharedRedisClient, isRedisConfigured } from '../infrastructure/redis-adapter.ts';
 
 export type RateLimitDimension = 'IP' | 'USER' | 'MERCHANT' | 'API_KEY' | 'ENDPOINT' | 'DEVICE';
 
@@ -8,7 +9,7 @@ export interface RateLimitPolicy {
   refillRatePerSec: number; // Tokens added per second
   windowMs: number; // Sliding window duration
   maxRequests: number; // Max requests within window
-  progressiveDelayAfter?: number; // Progressive delay in ms after X requests
+  progressiveDelayAfter?: number;
   lockoutThreshold?: number; // Failed count before lock
   lockoutDurationSec?: number; // Duration of temporary lock
 }
@@ -31,7 +32,6 @@ export interface DistributedCacheAdapter {
   del(key: string): Promise<void>;
 }
 
-// In-Memory Cluster-Ready Adapter with Redis Protocol Capability
 class InMemoryDistributedAdapter implements DistributedCacheAdapter {
   private store: Map<string, { value: string; expiresAt: number }> = new Map();
 
@@ -48,7 +48,7 @@ class InMemoryDistributedAdapter implements DistributedCacheAdapter {
   public async set(key: string, value: string, ttlSec: number): Promise<void> {
     this.store.set(key, {
       value,
-      expiresAt: Date.now() + ttlSec * 1000,
+      expiresAt: Date.now() + Math.max(1, ttlSec) * 1000,
     });
   }
 
@@ -66,7 +66,7 @@ class InMemoryDistributedAdapter implements DistributedCacheAdapter {
   public async expire(key: string, ttlSec: number): Promise<void> {
     const item = this.store.get(key);
     if (item) {
-      item.expiresAt = Date.now() + ttlSec * 1000;
+      item.expiresAt = Date.now() + Math.max(1, ttlSec) * 1000;
     }
   }
 
@@ -81,7 +81,6 @@ export class DistributedRateLimiter {
   private slidingWindows: Map<string, number[]> = new Map();
   private lockouts: Map<string, number> = new Map();
 
-  // Telemetry for monitoring dashboard
   public metrics = {
     totalEvaluations: 0,
     totalAllowed: 0,
@@ -97,16 +96,15 @@ export class DistributedRateLimiter {
     } as Record<RateLimitDimension, number>,
   };
 
-  // Pre-configured enterprise rate policies
   public policies: Record<string, RateLimitPolicy> = {
     LOGIN: {
       key: 'login',
       maxTokens: 5,
-      refillRatePerSec: 5 / 900, // 5 tokens per 15 min
+      refillRatePerSec: 5 / 900,
       windowMs: 15 * 60 * 1000,
       maxRequests: 5,
       lockoutThreshold: 5,
-      lockoutDurationSec: 900, // 15 min
+      lockoutDurationSec: 900,
     },
     REGISTRATION: {
       key: 'registration',
@@ -125,15 +123,15 @@ export class DistributedRateLimiter {
     },
     PAYMENT_INITIATE: {
       key: 'payment_initiate',
-      maxTokens: 30, // 30 req/min burst
+      maxTokens: 30,
       refillRatePerSec: 0.5,
       windowMs: 60 * 1000,
       maxRequests: 30,
     },
     API_CHECKOUT: {
       key: 'api_checkout',
-      maxTokens: 150, // 150 burst
-      refillRatePerSec: 5, // 300 req/min sustained
+      maxTokens: 150,
+      refillRatePerSec: 5,
       windowMs: 60 * 1000,
       maxRequests: 300,
     },
@@ -184,11 +182,16 @@ export class DistributedRateLimiter {
   };
 
   constructor(adapter?: DistributedCacheAdapter) {
-    this.adapter = adapter || new InMemoryDistributedAdapter();
+    this.adapter = adapter || getSharedRedisClient() || new InMemoryDistributedAdapter();
+  }
+
+  public isDistributedBacked(): boolean {
+    return isRedisConfigured();
   }
 
   /**
-   * Evaluates request against policy using dual Token-Bucket and Sliding-Window algorithms.
+   * Evaluates request against policy using distributed Redis counters (when configured)
+   * plus local token-bucket and sliding-window tracking.
    */
   public async checkLimit(
     dimension: RateLimitDimension,
@@ -200,10 +203,33 @@ export class DistributedRateLimiter {
     const policy =
       (typeof policyName === 'string' ? this.policies[policyName] : policyName) ||
       this.policies.API_CHECKOUT;
-    const bucketKey = `${dimension}:${policy.key}:${identifier}`;
+    const bucketKey = `etz:rl:${dimension}:${policy.key}:${identifier}`;
+    const lockKey = `etz:rl:lock:${dimension}:${policy.key}:${identifier}`;
     const now = Date.now();
 
-    // 1. Check if temporary lockout is active
+    // 1. Check distributed & local lockout
+    try {
+      const distributedLock = await this.adapter.get(lockKey);
+      if (distributedLock) {
+        const lockUntilMs = Number(distributedLock);
+        if (Number.isFinite(lockUntilMs) && lockUntilMs > now) {
+          this.metrics.totalBlocked++;
+          this.metrics.violationsByDimension[dimension]++;
+          return {
+            allowed: false,
+            remainingTokens: 0,
+            totalLimit: policy.maxRequests,
+            retryAfterSec: Math.max(1, Math.ceil((lockUntilMs - now) / 1000)),
+            isLockedOut: true,
+            dimension,
+            identifier,
+          };
+        }
+      }
+    } catch (err) {
+      console.error('[RateLimiter] Distributed lock check failed:', (err as Error).message);
+    }
+
     const lockoutUntil = this.lockouts.get(bucketKey);
     if (lockoutUntil && lockoutUntil > now) {
       this.metrics.totalBlocked++;
@@ -221,7 +247,43 @@ export class DistributedRateLimiter {
       this.lockouts.delete(bucketKey);
     }
 
-    // 2. Token Bucket Refill Calculation
+    // 2. Shared distributed counter (synchronizes across all pods when REDIS_URL is configured)
+    if (this.isDistributedBacked()) {
+      try {
+        const windowBucket = Math.floor(now / policy.windowMs);
+        const distWindowKey = `${bucketKey}:w:${windowBucket}`;
+        const count = await this.adapter.incr(distWindowKey);
+        if (count === 1) {
+          await this.adapter.expire(distWindowKey, Math.ceil(policy.windowMs / 1000) + 5);
+        }
+        if (count > policy.maxRequests) {
+          this.metrics.totalBlocked++;
+          this.metrics.violationsByDimension[dimension]++;
+          const windowEnd = (windowBucket + 1) * policy.windowMs;
+          const retryAfterSec = Math.max(1, Math.ceil((windowEnd - now) / 1000));
+          return {
+            allowed: false,
+            remainingTokens: 0,
+            totalLimit: policy.maxRequests,
+            retryAfterSec,
+            dimension,
+            identifier,
+          };
+        }
+        this.metrics.totalAllowed++;
+        return {
+          allowed: true,
+          remainingTokens: Math.max(0, policy.maxRequests - count),
+          totalLimit: policy.maxRequests,
+          dimension,
+          identifier,
+        };
+      } catch (err) {
+        console.error('[RateLimiter] Redis window evaluation error, using local fallback:', (err as Error).message);
+      }
+    }
+
+    // 3. Token Bucket Refill Calculation (local fallback / single-node mode)
     let bucket = this.tokenBuckets.get(bucketKey);
     if (!bucket) {
       bucket = { tokens: policy.maxTokens, lastRefill: now };
@@ -232,7 +294,7 @@ export class DistributedRateLimiter {
       bucket.lastRefill = now;
     }
 
-    // 3. Sliding Window History Verification
+    // 4. Sliding Window History Verification
     const timestamps = this.slidingWindows.get(bucketKey) || [];
     const validTimestamps = timestamps.filter((t) => now - t < policy.windowMs);
 
@@ -254,7 +316,6 @@ export class DistributedRateLimiter {
       };
     }
 
-    // Consume token
     bucket.tokens -= 1;
     validTimestamps.push(now);
 
@@ -271,43 +332,65 @@ export class DistributedRateLimiter {
     };
   }
 
-  /**
-   * Record failed security action (e.g. wrong password) to trigger progressive lockouts
-   */
   public recordFailure(dimension: RateLimitDimension, identifier: string, policyName: string): boolean {
     const policy = this.policies[policyName];
     if (!policy || !policy.lockoutThreshold) return false;
 
-    const bucketKey = `${dimension}:${policy.key}:${identifier}`;
-    const timestamps = this.slidingWindows.get(bucketKey) || [];
-    timestamps.push(Date.now());
+    const bucketKey = `etz:rl:${dimension}:${policy.key}:${identifier}`;
+    const lockKey = `etz:rl:lock:${dimension}:${policy.key}:${identifier}`;
+    const now = Date.now();
+    const timestamps = (this.slidingWindows.get(bucketKey) || []).filter((t) => now - t < policy.windowMs);
+    timestamps.push(now);
     this.slidingWindows.set(bucketKey, timestamps);
 
+    const lockDurationSec = policy.lockoutDurationSec || 900;
     if (timestamps.length >= policy.lockoutThreshold) {
-      const lockDuration = (policy.lockoutDurationSec || 900) * 1000;
-      this.lockouts.set(bucketKey, Date.now() + lockDuration);
+      const lockUntil = now + lockDurationSec * 1000;
+      this.lockouts.set(bucketKey, lockUntil);
+      this.adapter.set(lockKey, String(lockUntil), lockDurationSec).catch(() => {});
       this.metrics.lockedOutEntities++;
-      return true; // locked
+      return true;
     }
+
+    if (this.isDistributedBacked()) {
+      const failKey = `${bucketKey}:fail`;
+      this.adapter
+        .incr(failKey)
+        .then(async (cnt) => {
+          if (cnt === 1) {
+            await this.adapter.expire(failKey, Math.ceil(policy.windowMs / 1000));
+          }
+          if (cnt >= (policy.lockoutThreshold || 5)) {
+            const lockUntil = Date.now() + lockDurationSec * 1000;
+            this.lockouts.set(bucketKey, lockUntil);
+            await this.adapter.set(lockKey, String(lockUntil), lockDurationSec);
+          }
+        })
+        .catch(() => {});
+    }
+
     return false;
   }
 
   public resetLimit(dimension: RateLimitDimension, identifier: string, policyName: string): void {
     const policy = this.policies[policyName];
     if (!policy) return;
-    const bucketKey = `${dimension}:${policy.key}:${identifier}`;
+    const bucketKey = `etz:rl:${dimension}:${policy.key}:${identifier}`;
+    const lockKey = `etz:rl:lock:${dimension}:${policy.key}:${identifier}`;
     this.tokenBuckets.delete(bucketKey);
     this.slidingWindows.delete(bucketKey);
     this.lockouts.delete(bucketKey);
+    this.adapter.del(lockKey).catch(() => {});
+    this.adapter.del(`${bucketKey}:fail`).catch(() => {});
   }
 
-  /**
-   * Express Middleware Factory
-   */
-  public middleware(policyName: keyof typeof this.policies, dimensionSelector?: (req: Request) => { dimension: RateLimitDimension; identifier: string }) {
+  public middleware(
+    policyName: keyof typeof this.policies,
+    dimensionSelector?: (req: Request) => { dimension: RateLimitDimension; identifier: string }
+  ) {
     return async (req: Request, res: Response, next: NextFunction) => {
       let dimension: RateLimitDimension = 'IP';
-      let identifier = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.socket.remoteAddress || '127.0.0.1';
+      let identifier = req.ip || req.socket.remoteAddress || '127.0.0.1';
 
       if (dimensionSelector) {
         const selected = dimensionSelector(req);
@@ -316,8 +399,6 @@ export class DistributedRateLimiter {
       }
 
       const status = await this.checkLimit(dimension, identifier, policyName);
-
-      // Set Enterprise Rate Limit Headers (RFC 6585)
       res.setHeader('X-RateLimit-Limit', status.totalLimit);
       res.setHeader('X-RateLimit-Remaining', Math.max(0, status.remainingTokens));
 

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import QRCode from 'qrcode';
 import {
   Code2,
   Key,
@@ -24,6 +25,8 @@ import {
   Smartphone,
   MessageSquare,
   ArrowRight,
+  KeyRound,
+  RefreshCw,
 } from 'lucide-react';
 import { ApiKey, WebhookEndpoint, WebhookDelivery, DeveloperAccount, SmsMessage } from '../types/index.ts';
 
@@ -43,9 +46,32 @@ export const DeveloperPortal: React.FC = () => {
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
   const [devRegistrationSms, setDevRegistrationSms] = useState<SmsMessage | null>(null);
+  const [mfaPendingToken, setMfaPendingToken] = useState<string | null>(null);
+  const [mfaLoginCode, setMfaLoginCode] = useState('');
+
+  // Self-service password reset state
+  const [showForgotPassword, setShowForgotPassword] = useState(false);
+  const [resetStep, setResetStep] = useState<'request' | 'confirm'>('request');
+  const [resetIdentifier, setResetIdentifier] = useState('');
+  const [resetChallengeId, setResetChallengeId] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetMaskedDest, setResetMaskedDest] = useState('');
+  const [resetMfaEnabled, setResetMfaEnabled] = useState(false);
+  const [resetMsg, setResetMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [resetLoading, setResetLoading] = useState(false);
 
   // Portal tab
-  const [activeTab, setActiveTab] = useState<'keys' | 'webhooks' | 'playground' | 'docs'>('keys');
+  const [activeTab, setActiveTab] = useState<'keys' | 'webhooks' | 'playground' | 'docs' | 'security'>('keys');
+
+  // Security, MFA & Active Sessions state
+  const [mfaStatus, setMfaStatus] = useState<any>(null);
+  const [mfaEnrollData, setMfaEnrollData] = useState<any>(null);
+  const [mfaQrDataUrl, setMfaQrDataUrl] = useState<string>('');
+  const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [mfaMsg, setMfaMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isEnrollingMfa, setIsEnrollingMfa] = useState(false);
+  const [activeSessions, setActiveSessions] = useState<any[]>([]);
 
   // Keys state
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
@@ -55,8 +81,11 @@ export const DeveloperPortal: React.FC = () => {
   const [newKeyEnv, setNewKeyEnv] = useState<'test' | 'live'>('test');
   const [newKeyScopes, setNewKeyScopes] = useState<string[]>(['payments:write', 'payments:read']);
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
+  const [createKeyError, setCreateKeyError] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [regenTotpCode, setRegenTotpCode] = useState('');
+  const [regeneratedCodes, setRegeneratedCodes] = useState<string[] | null>(null);
 
   // Webhooks state
   const [webhooks, setWebhooks] = useState<WebhookEndpoint[]>([]);
@@ -87,6 +116,7 @@ export const DeveloperPortal: React.FC = () => {
     if (currentDeveloper && devToken) {
       loadKeys(currentDeveloper.id, devToken);
       loadWebhooks(currentDeveloper.id, devToken);
+      loadSecurityData(currentDeveloper.id, devToken);
     }
   }, [currentDeveloper, devToken]);
 
@@ -184,6 +214,13 @@ export const DeveloperPortal: React.FC = () => {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Authentication failed');
 
+        if (data.mfaRequired && data.mfaPendingToken) {
+          setMfaPendingToken(data.mfaPendingToken);
+          setMfaLoginCode('');
+          return;
+        }
+
+        setAuthPassword('');
         setDevToken(data.token);
         setCurrentDeveloper(data.developer);
       }
@@ -194,10 +231,216 @@ export const DeveloperPortal: React.FC = () => {
     }
   };
 
+  const handleDevMfaVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mfaPendingToken || !mfaLoginCode) return;
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth/mfa/verify-challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mfaPendingToken, code: mfaLoginCode }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Invalid verification code.');
+      setMfaPendingToken(null);
+      setMfaLoginCode('');
+      setAuthPassword('');
+      setDevToken(data.token);
+      setCurrentDeveloper(data.developer || null);
+    } catch (err: any) {
+      setAuthError(err.message || 'MFA verification failed.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleDevResetRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetIdentifier.trim()) return;
+    setResetLoading(true);
+    setResetMsg(null);
+    try {
+      const res = await fetch('/api/auth/password-reset/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountType: 'developer', identifier: resetIdentifier.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Unable to initiate password reset.');
+      setResetChallengeId(data.challengeId || '');
+      setResetMaskedDest(data.maskedDestination || 'registered phone');
+      setResetMfaEnabled(Boolean(data.mfaEnabled));
+      setResetStep('confirm');
+      setResetMsg({ type: 'success', text: data.message || 'Verification instructions sent.' });
+    } catch (err: any) {
+      setResetMsg({ type: 'error', text: err.message || 'Reset request failed.' });
+    } finally {
+      setResetLoading(false);
+    }
+  };
+
+  const handleDevResetConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetIdentifier.trim() || !resetCode.trim() || !resetNewPassword) return;
+    setResetLoading(true);
+    setResetMsg(null);
+    try {
+      const res = await fetch('/api/auth/password-reset/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountType: 'developer',
+          identifier: resetIdentifier.trim(),
+          challengeId: resetChallengeId || undefined,
+          verificationCode: resetCode.trim(),
+          newPassword: resetNewPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Password reset failed.');
+      setResetMsg({ type: 'success', text: 'Password updated! You can now sign in with your new password.' });
+      setResetCode('');
+      setResetNewPassword('');
+      setTimeout(() => {
+        setShowForgotPassword(false);
+        setResetStep('request');
+      }, 1500);
+    } catch (err: any) {
+      setResetMsg({ type: 'error', text: err.message || 'Password reset failed.' });
+    } finally {
+      setResetLoading(false);
+    }
+  };
+
+  const loadSecurityData = async (devId: string, tokenOverride?: string) => {
+    const activeTok = tokenOverride || devToken;
+    if (!activeTok) return;
+    try {
+      const [mfaRes, sessRes] = await Promise.all([
+        fetch('/api/auth/mfa/status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${activeTok}`,
+          },
+          body: JSON.stringify({ userId: devId, userType: 'developer' }),
+        }),
+        fetch(`/api/auth/sessions/${encodeURIComponent(devId)}`, {
+          headers: { Authorization: `Bearer ${activeTok}` },
+        }),
+      ]);
+      if (mfaRes.ok) {
+        setMfaStatus(await mfaRes.json());
+      }
+      if (sessRes.ok) {
+        const sData = await sessRes.json();
+        setActiveSessions(Array.isArray(sData) ? sData : []);
+      }
+    } catch (err) {
+      console.error('Failed to load developer security settings', err);
+    }
+  };
+
+  const handleStartMfaEnroll = async () => {
+    if (!currentDeveloper || !devToken) return;
+    setIsEnrollingMfa(true);
+    setMfaMsg(null);
+    try {
+      const res = await fetch('/api/auth/mfa/enroll', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devToken}`,
+        },
+        body: JSON.stringify({
+          userId: currentDeveloper.id,
+          email: currentDeveloper.email,
+          userType: 'developer',
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setMfaEnrollData(data);
+        const qrUrl = await QRCode.toDataURL(data.otpauthUrl, { width: 220, margin: 2 });
+        setMfaQrDataUrl(qrUrl);
+      } else {
+        setMfaMsg({ type: 'error', text: data.error || 'Failed to initiate MFA enrollment.' });
+      }
+    } catch (err: any) {
+      setMfaMsg({ type: 'error', text: err.message });
+    } finally {
+      setIsEnrollingMfa(false);
+    }
+  };
+
+  const handleConfirmMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentDeveloper || !totpVerifyCode || !devToken) return;
+    try {
+      const res = await fetch('/api/auth/mfa/confirm', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devToken}`,
+        },
+        body: JSON.stringify({ userId: currentDeveloper.id, code: totpVerifyCode }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setMfaMsg({ type: 'success', text: 'Two-factor authentication enabled on your developer account!' });
+        setMfaEnrollData(null);
+        setTotpVerifyCode('');
+        loadSecurityData(currentDeveloper.id, devToken);
+      } else {
+        setMfaMsg({ type: 'error', text: data.error || 'Invalid 6-digit authenticator code.' });
+      }
+    } catch (err: any) {
+      setMfaMsg({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleRevokeSession = async (sessionId: string) => {
+    if (!devToken || !currentDeveloper) return;
+    try {
+      await fetch('/api/auth/sessions/revoke', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devToken}`,
+        },
+        body: JSON.stringify({ sessionId }),
+      });
+      loadSecurityData(currentDeveloper.id, devToken);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleRevokeAllSessions = async () => {
+    if (!devToken || !currentDeveloper) return;
+    try {
+      await fetch('/api/auth/sessions/revoke-all', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devToken}`,
+        },
+        body: JSON.stringify({ userId: currentDeveloper.id }),
+      });
+      loadSecurityData(currentDeveloper.id, devToken);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
   const handleSignOut = async () => {
     const activeTok = devToken;
     setCurrentDeveloper(null);
     setDevToken(null);
+    setMfaPendingToken(null);
+    setMfaLoginCode('');
     setApiKeys([]);
     setWebhooks([]);
     setRevealedSecret(null);
@@ -214,6 +457,7 @@ export const DeveloperPortal: React.FC = () => {
   const handleCreateKey = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentDeveloper || !devToken) return;
+    setCreateKeyError(null);
 
     try {
       const res = await fetch(`/api/developer/${encodeURIComponent(currentDeveloper.id)}/keys`, {
@@ -234,9 +478,34 @@ export const DeveloperPortal: React.FC = () => {
         setRevealedSecret(data.rawSecretKey);
         setPlaygroundApiKey(data.rawSecretKey);
         loadKeys(currentDeveloper.id, devToken);
+      } else {
+        setCreateKeyError(data.message || data.error || 'Failed to provision API key.');
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setCreateKeyError(err.message || 'Network error provisioning API key.');
+    }
+  };
+
+  const handleRegenerateBackupCodes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentDeveloper || !devToken || !regenTotpCode) return;
+    setMfaMsg(null);
+    try {
+      const res = await fetch('/api/auth/mfa/backup-codes/regenerate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devToken}`,
+        },
+        body: JSON.stringify({ code: regenTotpCode }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to regenerate backup codes');
+      setRegeneratedCodes(data.backupCodes || []);
+      setRegenTotpCode('');
+      setMfaMsg({ type: 'success', text: 'New single-use 128-bit backup recovery codes generated.' });
+    } catch (err: any) {
+      setMfaMsg({ type: 'error', text: err.message });
     }
   };
 
@@ -385,144 +654,306 @@ export const DeveloperPortal: React.FC = () => {
             </div>
           </div>
 
-          <form onSubmit={handleDeveloperAuth} className="p-6 space-y-4">
-            {authError && (
-              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
-                {authError}
+          {mfaPendingToken ? (
+            <form onSubmit={handleDevMfaVerify} className="p-6 space-y-4">
+              {authError && (
+                <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
+                  {authError}
+                </div>
+              )}
+
+              <div className="p-3.5 bg-purple-50/70 dark:bg-purple-950/30 border border-purple-100 dark:border-purple-900/40 rounded-2xl text-xs text-purple-800 dark:text-purple-300">
+                Two-factor authentication is enabled on this developer account. Enter your 6-digit authenticator or backup recovery code.
               </div>
-            )}
 
-            {authMode === 'signup' && (
-              <>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Your Full Name *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={authFullName}
-                    onChange={(e) => setAuthFullName(e.target.value)}
-                    placeholder="e.g. Kwame Mensah"
-                    className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
-                  />
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Authenticator Verification Code *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={mfaLoginCode}
+                  onChange={(e) => setMfaLoginCode(e.target.value)}
+                  placeholder="000000"
+                  className="w-full px-4 py-2.5 text-sm text-center tracking-widest font-mono bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {authLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+                <span>Verify &amp; Enter Console</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMfaPendingToken(null);
+                  setMfaLoginCode('');
+                  setAuthError(null);
+                }}
+                className="w-full py-2 text-xs font-semibold text-slate-500 hover:text-slate-800"
+              >
+                Back to Password Sign In
+              </button>
+            </form>
+          ) : showForgotPassword ? (
+            <div className="p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <KeyRound className="w-4 h-4 text-blue-600" />
+                  <span>Reset Developer Password</span>
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowForgotPassword(false);
+                    setResetStep('request');
+                    setResetMsg(null);
+                  }}
+                  className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+                >
+                  Back to Sign In
+                </button>
+              </div>
+
+              {resetMsg && (
+                <div
+                  className={`p-3 rounded-2xl text-xs border ${
+                    resetMsg.type === 'success'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/40 border-red-200 text-red-700 dark:text-red-400'
+                  }`}
+                >
+                  {resetMsg.text}
                 </div>
+              )}
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Mobile Phone (for Instant SMS Notification) *
-                  </label>
-                  <input
-                    type="tel"
-                    required
-                    value={authPhone}
-                    onChange={(e) => setAuthPhone(e.target.value)}
-                    placeholder="0244123456"
-                    className="w-full px-4 py-2 text-xs font-mono bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
-                  />
-                  <p className="text-[10px] text-slate-400 mt-1">
-                    A telco SMS will be sent confirming your developer activation and API access.
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
+              {resetStep === 'request' ? (
+                <form onSubmit={handleDevResetRequest} className="space-y-4">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      App / Website Name *
+                      Registered Developer Email *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={resetIdentifier}
+                      onChange={(e) => setResetIdentifier(e.target.value)}
+                      placeholder="developer@yourcompany.com"
+                      className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={resetLoading}
+                    className="w-full py-2.5 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    {resetLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <span>Send Recovery Code</span>}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleDevResetConfirm} className="space-y-4">
+                  <div className="p-3 bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/40 rounded-2xl text-[11px] text-blue-800 dark:text-blue-300">
+                    Enter the 6-digit SMS code sent to <strong>{resetMaskedDest}</strong>
+                    {resetMfaEnabled ? ' or your 6-digit Authenticator / backup code.' : '.'}
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Verification Code *
                     </label>
                     <input
                       type="text"
                       required
-                      value={authAppName}
-                      onChange={(e) => setAuthAppName(e.target.value)}
-                      placeholder="e.g. Accra Shopper"
-                      className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
+                      value={resetCode}
+                      onChange={(e) => setResetCode(e.target.value)}
+                      placeholder="000000"
+                      className="w-full px-4 py-2 text-xs font-mono text-center tracking-widest bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Integration Type
+                      New Strong Password *
                     </label>
-                    <select
-                      value={authIntegrationType}
-                      onChange={(e) => setAuthIntegrationType(e.target.value)}
-                      className="w-full px-3 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
-                    >
-                      <option value="e_commerce">E-Commerce</option>
-                      <option value="mobile_app">Mobile App</option>
-                      <option value="pos_system">Physical POS</option>
-                      <option value="saas_billing">SaaS Subscription</option>
-                    </select>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={resetNewPassword}
+                      onChange={(e) => setResetNewPassword(e.target.value)}
+                      placeholder="Min 8 chars, upper, lower, digit"
+                      className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl"
+                    />
                   </div>
+                  <button
+                    type="submit"
+                    disabled={resetLoading}
+                    className="w-full py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-full flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    {resetLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <span>Confirm Password Reset</span>}
+                  </button>
+                </form>
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleDeveloperAuth} className="p-6 space-y-4">
+              {authError && (
+                <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
+                  {authError}
                 </div>
-              </>
-            )}
+              )}
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Developer Work Email *
-              </label>
-              <input
-                type="email"
-                required
-                value={authEmail}
-                onChange={(e) => setAuthEmail(e.target.value)}
-                placeholder="developer@yourcompany.com"
-                className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Password *
-              </label>
-              <input
-                type="password"
-                required
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                placeholder="••••••••••••"
-                className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={authLoading}
-              className="w-full py-3 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
-            >
-              {authLoading ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : authMode === 'signup' ? (
+              {authMode === 'signup' && (
                 <>
-                  <UserPlus className="w-4 h-4" />
-                  <span>Create Account & Provision Keys</span>
-                </>
-              ) : (
-                <>
-                  <LogIn className="w-4 h-4" />
-                  <span>Sign In to Console</span>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Your Full Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={authFullName}
+                      onChange={(e) => setAuthFullName(e.target.value)}
+                      placeholder="e.g. Kwame Mensah"
+                      className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Mobile Phone (for Instant SMS Notification) *
+                    </label>
+                    <input
+                      type="tel"
+                      required
+                      value={authPhone}
+                      onChange={(e) => setAuthPhone(e.target.value)}
+                      placeholder="0244123456"
+                      className="w-full px-4 py-2 text-xs font-mono bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
+                    />
+                    <p className="text-[10px] text-slate-400 mt-1">
+                      A telco SMS will be sent confirming your developer activation and API access.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        App / Website Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={authAppName}
+                        onChange={(e) => setAuthAppName(e.target.value)}
+                        placeholder="e.g. Accra Shopper"
+                        className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Integration Type
+                      </label>
+                      <select
+                        value={authIntegrationType}
+                        onChange={(e) => setAuthIntegrationType(e.target.value)}
+                        className="w-full px-3 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
+                      >
+                        <option value="e_commerce">E-Commerce</option>
+                        <option value="mobile_app">Mobile App</option>
+                        <option value="pos_system">Physical POS</option>
+                        <option value="saas_billing">SaaS Subscription</option>
+                      </select>
+                    </div>
+                  </div>
                 </>
               )}
-            </button>
 
-            {/* Signup guidance instead of hardcoded demo credentials */}
-            {authMode === 'signin' && (
-              <div className="pt-2 text-center text-[11px] text-slate-500">
-                Need sandbox or production API credentials?{' '}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthMode('signup');
-                    setAuthError(null);
-                  }}
-                  className="font-semibold text-blue-600 dark:text-cyan-400 hover:underline"
-                >
-                  Create a developer account
-                </button>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Developer Work Email *
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="developer@yourcompany.com"
+                  className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
+                />
               </div>
-            )}
-          </form>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Password *
+                  </label>
+                  {authMode === 'signin' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetIdentifier(authEmail);
+                        setShowForgotPassword(true);
+                        setResetStep('request');
+                        setResetMsg(null);
+                      }}
+                      className="text-[11px] font-semibold text-blue-600 dark:text-cyan-400 hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  required
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {authLoading ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : authMode === 'signup' ? (
+                  <>
+                    <UserPlus className="w-4 h-4" />
+                    <span>Create Account & Provision Keys</span>
+                  </>
+                ) : (
+                  <>
+                    <LogIn className="w-4 h-4" />
+                    <span>Sign In to Console</span>
+                  </>
+                )}
+              </button>
+
+              {authMode === 'signin' && (
+                <div className="pt-2 text-center text-[11px] text-slate-500">
+                  Need sandbox or production API credentials?{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('signup');
+                      setAuthError(null);
+                    }}
+                    className="font-semibold text-blue-600 dark:text-cyan-400 hover:underline"
+                  >
+                    Create a developer account
+                  </button>
+                </div>
+              )}
+            </form>
+          )}
         </div>
       </div>
     );
@@ -616,12 +1047,13 @@ export const DeveloperPortal: React.FC = () => {
       )}
 
       {/* Segmented Pill Tabs */}
-      <div className="flex items-center gap-2 p-1 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-full max-w-fit shadow-xs">
+      <div className="flex items-center gap-2 p-1 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-full max-w-fit shadow-xs overflow-x-auto scrollbar-none">
         {[
           { id: 'keys', label: 'My API Keys', icon: Key },
           { id: 'webhooks', label: 'Webhooks & HMAC', icon: Webhook },
           { id: 'playground', label: 'API Playground', icon: Terminal },
           { id: 'docs', label: 'SDK Examples', icon: FileCode },
+          { id: 'security', label: 'Security & MFA', icon: ShieldCheck },
         ].map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;
@@ -629,7 +1061,7 @@ export const DeveloperPortal: React.FC = () => {
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id as any)}
-              className={`inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold rounded-full transition-all ${
+              className={`inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold rounded-full transition-all whitespace-nowrap ${
                 isActive
                   ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900 shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -1014,6 +1446,197 @@ curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 $response = curl_exec($ch);
 curl_close($ch);`}</pre>
             )}
+              </div>
+        </div>
+      )}
+
+      {/* TAB 5: SECURITY, MFA & ACTIVE SESSIONS */}
+      {activeTab === 'security' && (
+        <div className="space-y-6">
+          <div className="p-6 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl shadow-xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Lock className="w-5 h-5 text-purple-600" />
+                  <h2 className="text-base font-extrabold text-slate-900 dark:text-white">Developer Two-Factor Authentication</h2>
+                  <span
+                    className={`text-[10px] font-mono uppercase px-2.5 py-0.5 rounded-full font-bold ${
+                      mfaStatus?.mfaEnabled
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                        : 'bg-amber-100 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                    }`}
+                  >
+                    {mfaStatus?.mfaEnabled ? 'MFA Protected' : 'MFA Recommended'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-1">
+                  Protect live API secret keys and webhook configurations with RFC 6238 authenticator codes.
+                </p>
+              </div>
+
+              {!mfaStatus?.mfaEnabled && !mfaEnrollData && (
+                <button
+                  onClick={handleStartMfaEnroll}
+                  disabled={isEnrollingMfa}
+                  className="px-5 py-2.5 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full transition-colors flex items-center gap-2 shadow-xs disabled:opacity-50"
+                >
+                  {isEnrollingMfa ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+                  <span>Enable Authenticator MFA</span>
+                </button>
+              )}
+            </div>
+
+            {mfaMsg && (
+              <div
+                className={`p-3 rounded-2xl text-xs font-medium ${
+                  mfaMsg.type === 'success'
+                    ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-200'
+                    : 'bg-red-50 text-red-800 dark:bg-red-950/40 dark:text-red-300 border border-red-200'
+                }`}
+              >
+                {mfaMsg.text}
+              </div>
+            )}
+
+            {mfaEnrollData && (
+              <div className="p-6 bg-[#F8FAF9] dark:bg-slate-800/60 rounded-3xl border border-slate-100 dark:border-slate-700 space-y-4">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">Scan Authenticator QR Code</h3>
+                <div className="flex flex-col sm:flex-row items-center gap-6">
+                  {mfaQrDataUrl && (
+                    <div className="p-3 bg-white rounded-2xl border border-slate-200 shadow-xs">
+                      <img src={mfaQrDataUrl} alt="Developer MFA QR Code" className="w-40 h-40" />
+                    </div>
+                  )}
+                  <div className="space-y-3 flex-1 text-xs">
+                    <div>
+                      <span className="text-[11px] text-slate-400 font-semibold block uppercase">Manual Secret Key</span>
+                      <code className="font-mono text-purple-600 dark:text-purple-400 font-bold bg-white dark:bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 inline-block mt-0.5">
+                        {mfaEnrollData.secret}
+                      </code>
+                    </div>
+                    <form onSubmit={handleConfirmMfa} className="space-y-2">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                        Enter 6-digit code from your authenticator app:
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          maxLength={6}
+                          required
+                          value={totpVerifyCode}
+                          onChange={(e) => setTotpVerifyCode(e.target.value)}
+                          placeholder="000000"
+                          className="px-4 py-2 text-sm font-mono text-center tracking-widest bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-full focus:ring-2 focus:ring-purple-600 outline-none w-36"
+                        />
+                        <button
+                          type="submit"
+                          className="px-5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-full transition-colors"
+                        >
+                          Verify &amp; Activate
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+
+                {mfaEnrollData.backupCodes && (
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-2">
+                    <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                      Emergency Backup Recovery Codes (Single-Use):
+                    </span>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs">
+                      {mfaEnrollData.backupCodes.map((code: string, i: number) => (
+                        <div key={i} className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-center">
+                          {code}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {mfaStatus?.mfaEnabled && (
+              <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                <form onSubmit={handleRegenerateBackupCodes} className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                    Rotate 128-bit Backup Recovery Codes:
+                  </span>
+                  <input
+                    type="text"
+                    maxLength={6}
+                    required
+                    value={regenTotpCode}
+                    onChange={(e) => setRegenTotpCode(e.target.value)}
+                    placeholder="Current TOTP"
+                    className="px-3 py-1.5 text-xs font-mono text-center bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-full w-32"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-1.5 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full"
+                  >
+                    Regenerate Codes
+                  </button>
+                </form>
+
+                {regeneratedCodes && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs pt-2">
+                    {regeneratedCodes.map((code, idx) => (
+                      <div key={idx} className="p-2 bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-center">
+                        {code}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl overflow-hidden shadow-xs">
+            <div className="p-6 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Active Developer Sessions</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Review and revoke workstations currently authenticated to this developer account.
+                </p>
+              </div>
+              {activeSessions.length > 1 && (
+                <button
+                  onClick={handleRevokeAllSessions}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-red-600 bg-red-50 hover:bg-red-100 dark:bg-red-950/40 rounded-full transition-colors"
+                >
+                  Logout All Devices
+                </button>
+              )}
+            </div>
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              {activeSessions.map((sess: any) => (
+                <div key={sess.sessionId} className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <span>{sess.deviceName}</span>
+                      {sess.mfaVerified && (
+                        <span className="text-[10px] font-mono px-2 py-0.5 bg-emerald-50 text-emerald-700 rounded-full font-bold">
+                          MFA Verified
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500 font-mono mt-0.5">
+                      IP: {sess.ipAddress} · Last Active: {new Date(sess.lastActivityAt).toLocaleString()}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => handleRevokeSession(sess.sessionId)}
+                    className="px-3 py-1 text-xs font-semibold text-slate-600 hover:text-red-600 bg-slate-50 dark:bg-slate-800 rounded-full transition-colors self-start sm:self-auto"
+                  >
+                    Revoke Device
+                  </button>
+                </div>
+              ))}
+              {activeSessions.length === 0 && (
+                <div className="p-6 text-center text-xs text-slate-400">Current active developer session recognized.</div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1049,6 +1672,11 @@ curl_close($ch);`}</pre>
               </div>
             ) : (
               <form onSubmit={handleCreateKey} className="space-y-3">
+                {createKeyError && (
+                  <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400">
+                    {createKeyError}
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Key Description Name</label>
                   <input
@@ -1068,7 +1696,7 @@ curl_close($ch);`}</pre>
                     className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl"
                   >
                     <option value="test">Test Mode (Simulation & Sandbox)</option>
-                    <option value="live">Live Mode (Production Payouts)</option>
+                    <option value="live">Live Mode (Requires Verified Linked Merchant)</option>
                   </select>
                 </div>
                 <div>

@@ -12,6 +12,35 @@
       },
       "required": ["status"]
     },
+    "Admin": {
+      "title": "Admin",
+      "description": "Authorized EasyTranz administrator registry managed exclusively via Admin SDK / console.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Authentication user UID.",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified administrator email address.",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "compliance", "ops"],
+          "description": "Administrator RBAC role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of admin provisioning."
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
     "User": {
       "title": "User",
       "description": "Authenticated EasyTranz user profile synced from Firebase Auth.",
@@ -248,6 +277,12 @@
         "$ref": "#/entities/ConnectionTest"
       },
       "description": "Firestore connectivity check document."
+    },
+    "/admins/{adminId}": {
+      "schema": {
+        "$ref": "#/entities/Admin"
+      },
+      "description": "Server-managed administrator registry documents keyed by Firebase Auth UID."
     },
     "/users/{userId}": {
       "schema": {

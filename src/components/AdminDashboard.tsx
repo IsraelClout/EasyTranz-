@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import QRCode from 'qrcode';
 import {
   ShieldAlert,
   ShieldCheck,
@@ -52,17 +53,35 @@ export const AdminDashboard: React.FC = () => {
   const [bootstrapEmail, setBootstrapEmail] = useState('');
   const [bootstrapPassword, setBootstrapPassword] = useState('');
   const [bootstrapConfirm, setBootstrapConfirm] = useState('');
+  const [bootstrapTokenInput, setBootstrapTokenInput] = useState('');
 
-  // MFA Step-up State
+  // MFA Step-up & Mandatory Enrollment State
   const [mfaPendingToken, setMfaPendingToken] = useState<string | null>(null);
   const [mfaCode, setMfaCode] = useState('');
+  const [mfaEnrollmentRequired, setMfaEnrollmentRequired] = useState(false);
+  const [stepUpMfaCode, setStepUpMfaCode] = useState('');
+  const [adminOperators, setAdminOperators] = useState<AdminUser[]>([]);
+  const [newOpEmail, setNewOpEmail] = useState('');
+  const [newOpName, setNewOpName] = useState('');
+  const [newOpPassword, setNewOpPassword] = useState('');
+  const [newOpRole, setNewOpRole] = useState<AdminUser['role']>('operations_admin');
+  const [opMsg, setOpMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [ledgerEnv, setLedgerEnv] = useState<'live' | 'test'>('live');
 
-  // Password Change State
+  // Password Change & MFA State
   const [currentPasswordInput, setCurrentPasswordInput] = useState('');
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [passwordMsg, setPasswordMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isChangingPassword, setIsChangingPassword] = useState(false);
+
+  const [mfaStatus, setMfaStatus] = useState<any>(null);
+  const [mfaEnrollData, setMfaEnrollData] = useState<any>(null);
+  const [mfaQrDataUrl, setMfaQrDataUrl] = useState<string>('');
+  const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [mfaMsg, setMfaMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isEnrollingMfa, setIsEnrollingMfa] = useState(false);
+  const [activeSessions, setActiveSessions] = useState<any[]>([]);
 
   // Platform Settings State
   const [settings, setSettings] = useState<PlatformSettings>({
@@ -134,12 +153,14 @@ export const AdminDashboard: React.FC = () => {
     if (currentAdmin && adminToken) {
       loadAdminData(adminToken);
       loadSettings(adminToken);
+      loadAdminSecurityData(currentAdmin.id, adminToken);
     }
   }, [currentAdmin, adminToken]);
 
-  const loadAdminData = async (tokOverride?: string) => {
+  const loadAdminData = async (tokOverride?: string, envOverride?: 'live' | 'test') => {
     const tok = tokOverride || adminToken;
     if (!tok) return;
+    const targetLedgerEnv = envOverride || ledgerEnv;
     setLoading(true);
     try {
       const headers = { Authorization: `Bearer ${tok}` };
@@ -154,23 +175,36 @@ export const AdminDashboard: React.FC = () => {
         fraudRes,
         kycRes,
         sarRes,
+        usersRes,
       ] = await Promise.all([
         fetch('/api/admin/stats', { headers }),
         fetch('/api/businesses', { headers }),
         fetch('/api/admin/audit-logs', { headers }),
         fetch('/api/notifications/sms', { headers }),
-        fetch('/api/ledger/trial-balance', { headers }),
-        fetch('/api/ledger/journal?limit=25', { headers }),
+        fetch(`/api/ledger/trial-balance?environment=${targetLedgerEnv}`, { headers }),
+        fetch(`/api/ledger/journal?limit=25&environment=${targetLedgerEnv}`, { headers }),
         fetch('/api/admin/dual-auth/all', { headers }),
         fetch('/api/admin/fraud/cases', { headers }),
         fetch('/api/compliance/kyc-records', { headers }),
         fetch('/api/compliance/sar-reports', { headers }),
+        fetch('/api/admin/users', { headers }),
       ]);
 
       if (statsRes.status === 401) {
         handleAdminSignOut();
         return;
       }
+
+      if (statsRes.status === 403) {
+        const errBody = await statsRes.json().catch(() => ({}));
+        if (errBody?.code === 'MFA_ENROLLMENT_REQUIRED') {
+          setMfaEnrollmentRequired(true);
+          setActiveTab('security');
+          return;
+        }
+      }
+
+      setMfaEnrollmentRequired(false);
 
       const [
         statsData,
@@ -183,6 +217,7 @@ export const AdminDashboard: React.FC = () => {
         fraudData,
         kycData,
         sarData,
+        usersData,
       ] = await Promise.all([
         statsRes.ok ? statsRes.json() : null,
         bizRes.ok ? bizRes.json() : [],
@@ -194,6 +229,7 @@ export const AdminDashboard: React.FC = () => {
         fraudRes.ok ? fraudRes.json() : [],
         kycRes.ok ? kycRes.json() : [],
         sarRes.ok ? sarRes.json() : [],
+        usersRes.ok ? usersRes.json() : [],
       ]);
 
       setStats(statsData);
@@ -206,6 +242,7 @@ export const AdminDashboard: React.FC = () => {
       setFraudCases(Array.isArray(fraudData) ? fraudData : []);
       setKycRecords(Array.isArray(kycData) ? kycData : []);
       setSarReports(Array.isArray(sarData) ? sarData : []);
+      setAdminOperators(Array.isArray(usersData) ? usersData : []);
     } catch (e) {
       console.error('Failed to load admin data:', e);
     } finally {
@@ -381,15 +418,24 @@ export const AdminDashboard: React.FC = () => {
       return;
     }
 
+    if (!bootstrapTokenInput.trim()) {
+      setAdminLoginError('One-time bootstrap token is required.');
+      return;
+    }
+
     setAdminLoginLoading(true);
     try {
       const res = await fetch('/api/admin/bootstrap', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bootstrap-token': bootstrapTokenInput.trim(),
+        },
         body: JSON.stringify({
           email: bootstrapEmail,
           password: bootstrapPassword,
           name: bootstrapName,
+          bootstrapToken: bootstrapTokenInput.trim(),
         }),
       });
 
@@ -399,6 +445,9 @@ export const AdminDashboard: React.FC = () => {
       setSetupRequired(false);
       setBootstrapPassword('');
       setBootstrapConfirm('');
+      setBootstrapTokenInput('');
+      setMfaEnrollmentRequired(Boolean(data.mustEnrollMfa));
+      if (data.mustEnrollMfa) setActiveTab('security');
       setAdminToken(data.token);
       setCurrentAdmin(data.admin);
     } catch (err: any) {
@@ -434,6 +483,8 @@ export const AdminDashboard: React.FC = () => {
       }
 
       setAdminPassword('');
+      setMfaEnrollmentRequired(Boolean(data.mustEnrollMfa));
+      if (data.mustEnrollMfa) setActiveTab('security');
       setAdminToken(data.token);
       setCurrentAdmin(data.admin);
     } catch (err: any) {
@@ -462,6 +513,7 @@ export const AdminDashboard: React.FC = () => {
       setMfaPendingToken(null);
       setMfaCode('');
       setAdminPassword('');
+      setMfaEnrollmentRequired(false);
       setAdminToken(data.token);
       setCurrentAdmin(data.admin || {
         id: data.session?.userId || 'admin_sys_01',
@@ -482,6 +534,7 @@ export const AdminDashboard: React.FC = () => {
     setCurrentAdmin(null);
     setAdminToken(null);
     setMfaPendingToken(null);
+    setMfaEnrollmentRequired(false);
     setMfaCode('');
     setAdminPassword('');
     setStats(null);
@@ -532,6 +585,126 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
+  const loadAdminSecurityData = async (adminId: string, tokOverride?: string) => {
+    const tok = tokOverride || adminToken;
+    if (!tok) return;
+    try {
+      const [mfaRes, sessRes] = await Promise.all([
+        fetch('/api/auth/mfa/status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tok}`,
+          },
+          body: JSON.stringify({ userId: adminId, userType: 'admin' }),
+        }),
+        fetch(`/api/auth/sessions/${encodeURIComponent(adminId)}`, {
+          headers: { Authorization: `Bearer ${tok}` },
+        }),
+      ]);
+      if (mfaRes.ok) {
+        setMfaStatus(await mfaRes.json());
+      }
+      if (sessRes.ok) {
+        const sData = await sessRes.json();
+        setActiveSessions(Array.isArray(sData) ? sData : []);
+      }
+    } catch (err) {
+      console.error('Failed to load admin security data', err);
+    }
+  };
+
+  const handleStartAdminMfaEnroll = async () => {
+    if (!currentAdmin || !adminToken) return;
+    setIsEnrollingMfa(true);
+    setMfaMsg(null);
+    try {
+      const res = await fetch('/api/auth/mfa/enroll', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ userId: currentAdmin.id, email: currentAdmin.email, userType: 'admin' }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setMfaEnrollData(data);
+        const qrUrl = await QRCode.toDataURL(data.otpauthUrl, { width: 220, margin: 2 });
+        setMfaQrDataUrl(qrUrl);
+      } else {
+        setMfaMsg({ type: 'error', text: data.error || 'Failed to start MFA enrollment.' });
+      }
+    } catch (err: any) {
+      setMfaMsg({ type: 'error', text: err.message });
+    } finally {
+      setIsEnrollingMfa(false);
+    }
+  };
+
+  const handleConfirmAdminMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentAdmin || !adminToken || !totpVerifyCode) return;
+    try {
+      const res = await fetch('/api/auth/mfa/confirm', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ userId: currentAdmin.id, code: totpVerifyCode }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setMfaMsg({ type: 'success', text: 'Super Admin Two-Factor Authentication successfully enabled!' });
+        setMfaEnrollData(null);
+        setTotpVerifyCode('');
+        setMfaEnrollmentRequired(false);
+        await loadAdminSecurityData(currentAdmin.id, adminToken);
+        await loadAdminData(adminToken);
+        await loadSettings(adminToken);
+      } else {
+        setMfaMsg({ type: 'error', text: data.error || 'Invalid verification code.' });
+      }
+    } catch (err: any) {
+      setMfaMsg({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleRevokeAdminSession = async (sessionId: string) => {
+    if (!adminToken || !currentAdmin) return;
+    try {
+      await fetch('/api/auth/sessions/revoke', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ sessionId }),
+      });
+      loadAdminSecurityData(currentAdmin.id, adminToken);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleRevokeAllAdminSessions = async () => {
+    if (!adminToken || !currentAdmin) return;
+    try {
+      await fetch('/api/auth/sessions/revoke-all', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ userId: currentAdmin.id }),
+      });
+      loadAdminSecurityData(currentAdmin.id, adminToken);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminToken) return;
@@ -578,6 +751,62 @@ export const AdminDashboard: React.FC = () => {
       }
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const handleToggleLiveMode = async (businessId: string, isLiveEnabled: boolean, payoutEnabled: boolean) => {
+    if (!adminToken) return;
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      };
+      if (stepUpMfaCode.trim()) headers['X-MFA-Code'] = stepUpMfaCode.trim();
+      const res = await fetch(`/api/admin/business/${encodeURIComponent(businessId)}/live-mode`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ isLiveEnabled, payoutEnabled }),
+      });
+      if (res.ok) {
+        loadAdminData();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        setDualAuthNotice({ type: 'error', text: d.message || d.error || 'Live mode update rejected.' });
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleCreateAdminOperator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    setOpMsg(null);
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      };
+      if (stepUpMfaCode.trim()) headers['X-MFA-Code'] = stepUpMfaCode.trim();
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          email: newOpEmail,
+          name: newOpName,
+          password: newOpPassword,
+          role: newOpRole,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || data.error || 'Failed to provision operator');
+      setNewOpEmail('');
+      setNewOpName('');
+      setNewOpPassword('');
+      setOpMsg({ type: 'success', text: `Provisioned ${data.admin.role} operator ${data.admin.email}.` });
+      loadAdminData();
+    } catch (err: any) {
+      setOpMsg({ type: 'error', text: err.message });
     }
   };
 
@@ -695,6 +924,20 @@ export const AdminDashboard: React.FC = () => {
                   onChange={(e) => setBootstrapConfirm(e.target.value)}
                   placeholder="••••••••••••"
                   className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  One-Time Bootstrap Token * (from server provision CLI or ADMIN_BOOTSTRAP_TOKEN)
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={bootstrapTokenInput}
+                  onChange={(e) => setBootstrapTokenInput(e.target.value)}
+                  placeholder="Enter single-use server bootstrap token"
+                  className="w-full px-4 py-2.5 text-xs font-mono bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
                 />
               </div>
 
@@ -855,14 +1098,39 @@ export const AdminDashboard: React.FC = () => {
         </div>
       </div>
 
+      {/* Mandatory MFA Onboarding Gate Banner */}
+      {mfaEnrollmentRequired && (
+        <div className="p-5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                Mandatory Two-Factor Authentication Required
+              </h3>
+              <p className="text-xs text-amber-800 dark:text-amber-300 mt-0.5">
+                Enroll and activate TOTP Multi-Factor Authentication below to unlock administrator console actions.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => setActiveTab('security')}
+            className="px-4 py-2 text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white rounded-full shrink-0"
+          >
+            Enroll MFA Now
+          </button>
+        </div>
+      )}
+
       {/* KPI Cards Grid (Vantage Minimal FinTech Style) */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <div className="p-5 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] space-y-1">
-          <span className="text-xs text-slate-500 font-medium block">Total Gateway Volume</span>
+          <span className="text-xs text-slate-500 font-medium block">Live Real-Money Volume</span>
           <div className="text-2xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight">
-            GH₵{stats?.totalVolumeGHS || '0.00'}
+            GH₵{stats?.liveVolumeGHS || stats?.totalVolumeGHS || '0.00'}
           </div>
-          <div className="text-[11px] text-emerald-600 font-medium">Across all registered merchants</div>
+          <div className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+            Test Sandbox: GH₵{stats?.testVolumeGHS || '0.00'}
+          </div>
         </div>
 
         <div className="p-5 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] space-y-1">
@@ -871,14 +1139,14 @@ export const AdminDashboard: React.FC = () => {
             {stats?.totalBusinesses || 0}
           </div>
           <div className="text-[11px] text-slate-500">
-            {stats?.verifiedBusinesses || 0} Verified · {stats?.pendingBusinesses || 0} Pending
+            {stats?.verifiedBusinesses || 0} Verified · {stats?.liveEnabledBusinesses || 0} Live Active
           </div>
         </div>
 
         <div className="p-5 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] space-y-1">
-          <span className="text-xs text-slate-500 font-medium block">Total Transactions</span>
+          <span className="text-xs text-slate-500 font-medium block">Live / Test Transactions</span>
           <div className="text-2xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight">
-            {stats?.totalTransactions || 0}
+            {stats?.liveTransactions || 0} <span className="text-sm text-slate-400 font-normal">/ {stats?.testTransactions || 0} test</span>
           </div>
           <div className="text-[11px] text-slate-500">
             {stats?.successfulTransactions || 0} Successful · {stats?.failedTransactions || 0} Failed
@@ -890,7 +1158,7 @@ export const AdminDashboard: React.FC = () => {
           <div className="text-2xl font-extrabold text-purple-600 dark:text-purple-400 tabular-nums tracking-tight">
             {stats?.totalDevelopers || 0}
           </div>
-          <div className="text-[11px] text-slate-500">Active API integrations</div>
+          <div className="text-[11px] text-slate-500">Role: {currentAdmin.role}</div>
         </div>
       </div>
 
@@ -947,7 +1215,7 @@ export const AdminDashboard: React.FC = () => {
                 <th className="px-6 py-4">Owner / Contact</th>
                 <th className="px-6 py-4">Category</th>
                 <th className="px-6 py-4">Settlement MoMo</th>
-                <th className="px-6 py-4">KYC Status</th>
+                <th className="px-6 py-4">KYC & Live Gate</th>
                 <th className="px-6 py-4 text-right">Approval Actions</th>
               </tr>
             </thead>
@@ -966,9 +1234,12 @@ export const AdminDashboard: React.FC = () => {
                     {b.category}
                   </td>
                   <td className="px-6 py-4 font-mono text-slate-700 dark:text-slate-300">
-                    {b.network}: {b.momoNumber.slice(0, 4)}••••{b.momoNumber.slice(-3)}
+                    <div>{b.network}: {b.momoNumber.slice(0, 4)}••••{b.momoNumber.slice(-3)}</div>
+                    <div className="text-[10px] text-slate-400">
+                      Live: GH₵{((b.liveAvailableBalance ?? b.availableBalance ?? 0) / 100).toFixed(2)} · Test: GH₵{((b.testAvailableBalance ?? 0) / 100).toFixed(2)}
+                    </div>
                   </td>
-                  <td className="px-6 py-4">
+                  <td className="px-6 py-4 space-y-1">
                     <span
                       className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
                         b.verificationStatus === 'verified'
@@ -978,8 +1249,11 @@ export const AdminDashboard: React.FC = () => {
                           : 'bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-400'
                       }`}
                     >
-                      {b.verificationStatus.toUpperCase()}
+                      KYC: {b.verificationStatus.toUpperCase()}
                     </span>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      {b.isLiveEnabled ? 'LIVE ENABLED' : 'SANDBOX ONLY'} · {b.payoutEnabled ? 'PAYOUTS ON' : 'PAYOUTS OFF'}
+                    </div>
                   </td>
                   <td className="px-6 py-4 text-right space-x-2">
                     {b.verificationStatus !== 'verified' && (
@@ -991,12 +1265,24 @@ export const AdminDashboard: React.FC = () => {
                       </button>
                     )}
                     {b.verificationStatus === 'verified' && (
-                      <button
-                        onClick={() => handleUpdateStatus(b.businessId, 'suspended')}
-                        className="px-3 py-1 text-xs font-semibold text-red-600 hover:text-red-700 bg-red-50 dark:bg-red-950/30 rounded-full transition-colors"
-                      >
-                        Suspend
-                      </button>
+                      <>
+                        <button
+                          onClick={() => handleToggleLiveMode(b.businessId, !b.isLiveEnabled, !b.isLiveEnabled)}
+                          className={`px-3 py-1 text-xs font-semibold rounded-full transition-colors ${
+                            b.isLiveEnabled
+                              ? 'text-amber-700 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300'
+                              : 'text-white bg-blue-600 hover:bg-blue-700'
+                          }`}
+                        >
+                          {b.isLiveEnabled ? 'Disable Live' : 'Enable Live'}
+                        </button>
+                        <button
+                          onClick={() => handleUpdateStatus(b.businessId, 'suspended')}
+                          className="px-3 py-1 text-xs font-semibold text-red-600 hover:text-red-700 bg-red-50 dark:bg-red-950/30 rounded-full transition-colors"
+                        >
+                          Suspend
+                        </button>
+                      </>
                     )}
                   </td>
                 </tr>
@@ -1012,17 +1298,36 @@ export const AdminDashboard: React.FC = () => {
           {/* Trial Balance Health Banner */}
           <div className="p-6 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <Scale className="w-5 h-5 text-emerald-600" />
                 <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
-                  Double-Entry General Ledger (Chart of Accounts)
+                  Double-Entry General Ledger ({ledgerEnv.toUpperCase()} Books)
                 </h2>
                 <span className="text-[10px] font-mono uppercase bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/40 px-2 py-0.5 rounded-full font-bold">
                   {trialBalance?.isBalanced ? 'Trial Balance Balanced' : 'Verifying Invariants'}
                 </span>
+                <div className="inline-flex bg-slate-100 dark:bg-slate-800 p-0.5 rounded-full ml-2">
+                  {(['live', 'test'] as const).map((envOpt) => (
+                    <button
+                      key={envOpt}
+                      type="button"
+                      onClick={() => {
+                        setLedgerEnv(envOpt);
+                        loadAdminData(adminToken || undefined, envOpt);
+                      }}
+                      className={`px-3 py-1 text-[10px] font-mono uppercase rounded-full font-bold transition-all ${
+                        ledgerEnv === envOpt
+                          ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      {envOpt}
+                    </button>
+                  ))}
+                </div>
               </div>
               <p className="text-xs text-slate-500 mt-1">
-                Audited mathematical single source of truth. Every transaction posts equal debits and credits with cryptographic hash chaining.
+                Isolated general ledgers for real-money LIVE clearing and sandbox TEST simulations. Debits always equal Credits.
               </p>
             </div>
 
@@ -1740,85 +2045,344 @@ export const AdminDashboard: React.FC = () => {
         </form>
       )}
 
-      {/* TAB 3: SECURITY & CHANGE PASSWORD */}
+      {/* TAB 3: SECURITY, MFA, SESSIONS & CHANGE PASSWORD */}
       {activeTab === 'security' && (
-        <div className="max-w-lg mx-auto p-7 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] space-y-6">
-          <div>
-            <h2 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
-              <KeyRound className="w-5 h-5 text-purple-600 dark:text-purple-400" />
-              <span>Change Administrator Password</span>
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Update the master credential used to authenticate to the EasyTranz management console.
-            </p>
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            {/* Password Update Card */}
+            <div className="p-7 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] space-y-6">
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <KeyRound className="w-5 h-5 text-purple-600 dark:text-purple-400" />
+                  <span>Change Administrator Password</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Update the master credential used to authenticate to the EasyTranz management console.
+                </p>
+              </div>
+
+              {passwordMsg && (
+                <div
+                  className={`p-3 rounded-2xl border text-xs ${
+                    passwordMsg.type === 'success'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/40 text-emerald-700 dark:text-emerald-400'
+                      : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-400'
+                  }`}
+                >
+                  {passwordMsg.text}
+                </div>
+              )}
+
+              <form onSubmit={handlePasswordChange} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Current Password *
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={currentPasswordInput}
+                    onChange={(e) => setCurrentPasswordInput(e.target.value)}
+                    placeholder="Enter current password"
+                    className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    New Password (Minimum 8 characters) *
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPasswordInput}
+                    onChange={(e) => setNewPasswordInput(e.target.value)}
+                    placeholder="Enter new strong password"
+                    className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Confirm New Password *
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={confirmPasswordInput}
+                    onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                    placeholder="Re-type new password"
+                    className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isChangingPassword}
+                  className="w-full py-3 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  {isChangingPassword ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                  <span>Update Password</span>
+                </button>
+              </form>
+            </div>
+
+            {/* Administrator MFA Enrollment Card */}
+            <div className="p-7 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Fingerprint className="w-5 h-5 text-purple-600 dark:text-purple-400" />
+                    <h2 className="text-base font-extrabold text-slate-900 dark:text-white">Super Admin MFA</h2>
+                    <span
+                      className={`text-[10px] font-mono uppercase px-2.5 py-0.5 rounded-full font-bold ${
+                        mfaStatus?.mfaEnabled
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                          : 'bg-amber-100 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                      }`}
+                    >
+                      {mfaStatus?.mfaEnabled ? 'MFA Active' : 'Recommended'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Require RFC 6238 authenticator verification on Super Admin login.
+                  </p>
+                </div>
+
+                {!mfaStatus?.mfaEnabled && !mfaEnrollData && (
+                  <button
+                    onClick={handleStartAdminMfaEnroll}
+                    disabled={isEnrollingMfa}
+                    className="px-4 py-2 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full transition-colors flex items-center gap-1.5 shadow-xs disabled:opacity-50 self-start sm:self-auto"
+                  >
+                    {isEnrollingMfa ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                    <span>Enable MFA</span>
+                  </button>
+                )}
+              </div>
+
+              {mfaMsg && (
+                <div
+                  className={`p-3 rounded-2xl border text-xs ${
+                    mfaMsg.type === 'success'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/40 border-red-200 text-red-700 dark:text-red-400'
+                  }`}
+                >
+                  {mfaMsg.text}
+                </div>
+              )}
+
+              {mfaEnrollData && (
+                <div className="p-5 bg-[#F8FAF9] dark:bg-slate-800/60 rounded-2xl border border-slate-100 dark:border-slate-700 space-y-4">
+                  <div className="flex flex-col sm:flex-row items-center gap-4">
+                    {mfaQrDataUrl && (
+                      <div className="p-2.5 bg-white rounded-xl border border-slate-200 shadow-xs shrink-0">
+                        <img src={mfaQrDataUrl} alt="Admin MFA QR Code" className="w-32 h-32" />
+                      </div>
+                    )}
+                    <div className="space-y-2.5 flex-1 text-xs">
+                      <div>
+                        <span className="text-[10px] text-slate-400 font-semibold block uppercase">Manual Secret Key</span>
+                        <code className="font-mono text-purple-600 dark:text-purple-400 font-bold text-[11px] break-all">
+                          {mfaEnrollData.secret}
+                        </code>
+                      </div>
+                      <form onSubmit={handleConfirmAdminMfa} className="space-y-2">
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            maxLength={6}
+                            required
+                            value={totpVerifyCode}
+                            onChange={(e) => setTotpVerifyCode(e.target.value)}
+                            placeholder="000000"
+                            className="px-3 py-1.5 text-xs font-mono text-center tracking-widest bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-full w-28"
+                          />
+                          <button
+                            type="submit"
+                            className="px-4 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-full"
+                          >
+                            Activate
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+                  </div>
+
+                  {mfaEnrollData.backupCodes && (
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1.5">
+                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                        Emergency Backup Codes:
+                      </span>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-mono text-[11px]">
+                        {mfaEnrollData.backupCodes.map((code: string, i: number) => (
+                          <div key={i} className="p-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-center">
+                            {code}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
-          {passwordMsg && (
-            <div
-              className={`p-3 rounded-2xl border text-xs ${
-                passwordMsg.type === 'success'
-                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/40 text-emerald-700 dark:text-emerald-400'
-                  : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-400'
-              }`}
-            >
-              {passwordMsg.text}
+          {/* Active Admin Sessions */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl overflow-hidden shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)]">
+            <div className="p-6 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Active Administrator Sessions</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Review and revoke authenticated administrator console sessions.
+                </p>
+              </div>
+              {activeSessions.length > 1 && (
+                <button
+                  onClick={handleRevokeAllAdminSessions}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-red-600 bg-red-50 hover:bg-red-100 dark:bg-red-950/40 rounded-full transition-colors"
+                >
+                  Revoke All Other Devices
+                </button>
+              )}
+            </div>
+
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              {activeSessions.map((sess: any) => (
+                <div key={sess.sessionId} className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <span>{sess.deviceName}</span>
+                      {sess.mfaVerified && (
+                        <span className="text-[10px] font-mono px-2 py-0.5 bg-emerald-50 text-emerald-700 rounded-full font-bold">
+                          MFA Verified
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500 font-mono mt-0.5">
+                      IP: {sess.ipAddress} · Last Active: {new Date(sess.lastActivityAt).toLocaleString()}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => handleRevokeAdminSession(sess.sessionId)}
+                    className="px-3 py-1 text-xs font-semibold text-slate-600 hover:text-red-600 bg-slate-50 dark:bg-slate-800 rounded-full transition-colors self-start sm:self-auto"
+                  >
+                    Revoke Session
+                  </button>
+                </div>
+              ))}
+              {activeSessions.length === 0 && (
+                <div className="p-6 text-center text-xs text-slate-400">Current administrator session recognized.</div>
+              )}
+            </div>
+          </div>
+
+          {/* Admin Operators & Role Management (Super Admin RBAC) */}
+          {currentAdmin.role === 'super_admin' && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800/80 rounded-3xl p-6 space-y-5 shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)]">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                    Administrator Operators (RBAC)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Provision least-privilege operators (compliance, ops, super_admin) for independent Four-Eyes authorization.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="text-[11px] font-semibold text-slate-500">Step-Up MFA (optional):</label>
+                  <input
+                    type="text"
+                    maxLength={6}
+                    value={stepUpMfaCode}
+                    onChange={(e) => setStepUpMfaCode(e.target.value)}
+                    placeholder="000000"
+                    className="w-24 px-3 py-1 text-xs font-mono text-center bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-full"
+                  />
+                </div>
+              </div>
+
+              {opMsg && (
+                <div
+                  className={`p-3 rounded-2xl text-xs border ${
+                    opMsg.type === 'success'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/40 border-red-200 text-red-700 dark:text-red-400'
+                  }`}
+                >
+                  {opMsg.text}
+                </div>
+              )}
+
+              <form onSubmit={handleCreateAdminOperator} className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+                <input
+                  type="text"
+                  required
+                  value={newOpName}
+                  onChange={(e) => setNewOpName(e.target.value)}
+                  placeholder="Operator Full Name"
+                  className="px-3.5 py-2 bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <input
+                  type="email"
+                  required
+                  value={newOpEmail}
+                  onChange={(e) => setNewOpEmail(e.target.value)}
+                  placeholder="operator@company.gh"
+                  className="px-3.5 py-2 bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={newOpPassword}
+                  onChange={(e) => setNewOpPassword(e.target.value)}
+                  placeholder="Strong Temp Password"
+                  className="px-3.5 py-2 bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <div className="flex gap-2">
+                  <select
+                    value={newOpRole}
+                    onChange={(e) => setNewOpRole(e.target.value as AdminUser['role'])}
+                    className="flex-1 px-3 py-2 bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="operations_admin">operations_admin</option>
+                    <option value="compliance_admin">compliance_admin</option>
+                    <option value="support_admin">support_admin</option>
+                    <option value="super_admin">super_admin</option>
+                  </select>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 text-xs font-bold bg-purple-600 hover:bg-purple-700 text-white rounded-full"
+                  >
+                    Add
+                  </button>
+                </div>
+              </form>
+
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                {adminOperators.map((op) => (
+                  <div key={op.id} className="py-2.5 flex items-center justify-between">
+                    <div>
+                      <span className="font-bold text-slate-900 dark:text-white">{op.name}</span>
+                      <span className="text-slate-500 ml-2 font-mono text-[11px]">{op.email}</span>
+                    </div>
+                    <div className="flex items-center gap-2 font-mono text-[10px]">
+                      <span className="px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 dark:bg-purple-950/40 dark:text-purple-300 font-bold uppercase">
+                        {op.role}
+                      </span>
+                      <span className={!op.mustEnrollMfa ? 'text-emerald-600 font-bold' : 'text-amber-600'}>
+                        {!op.mustEnrollMfa ? 'MFA Active' : 'MFA Pending'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
-
-          <form onSubmit={handlePasswordChange} className="space-y-4">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Current Password *
-              </label>
-              <input
-                type="password"
-                required
-                value={currentPasswordInput}
-                onChange={(e) => setCurrentPasswordInput(e.target.value)}
-                placeholder="Enter current password"
-                className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                New Password (Minimum 8 characters) *
-              </label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={newPasswordInput}
-                onChange={(e) => setNewPasswordInput(e.target.value)}
-                placeholder="Enter new strong password"
-                className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Confirm New Password *
-              </label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={confirmPasswordInput}
-                onChange={(e) => setConfirmPasswordInput(e.target.value)}
-                placeholder="Re-type new password"
-                className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-purple-600 outline-none"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={isChangingPassword}
-              className="w-full py-3 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-50"
-            >
-              {isChangingPassword ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-              <span>Update Password</span>
-            </button>
-          </form>
         </div>
       )}
 

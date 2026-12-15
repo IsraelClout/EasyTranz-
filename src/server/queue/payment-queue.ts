@@ -41,6 +41,7 @@ export class PaymentQueueService {
   private workerInterval: NodeJS.Timeout | null = null;
   private concurrencyLimit = 10;
   private activeJobsCount = 0;
+  private jobHandlers: Map<QueueJob['type'], (payload: any) => Promise<void>> = new Map();
 
   // Telemetry metrics
   public metrics = {
@@ -266,22 +267,31 @@ export class PaymentQueueService {
     }
   }
 
+  public registerHandler(type: QueueJob['type'], handler: (payload: any) => Promise<void>): void {
+    this.jobHandlers.set(type, handler);
+  }
+
   private async handleJobPayload(job: QueueJob): Promise<void> {
+    const registeredHandler = this.jobHandlers.get(job.type);
+    if (registeredHandler) {
+      await registeredHandler(job.payload);
+      if (job.type === 'OUTBOX_DISPATCH' && job.payload?.outboxId) {
+        this.markOutboxPublished(job.payload.outboxId);
+      }
+      return;
+    }
+
     switch (job.type) {
       case 'OUTBOX_DISPATCH': {
         const { outboxId } = job.payload;
         this.markOutboxPublished(outboxId);
         break;
       }
-      case 'PAYMENT_VERIFICATION': {
-        // Provider status polling logic runs in background without blocking API
-        break;
-      }
+      case 'PAYMENT_VERIFICATION':
       case 'WEBHOOK_DELIVERY':
       case 'NOTIFICATION_DISPATCH':
       case 'LEDGER_POSTING':
       case 'SETTLEMENT_BATCH':
-        // Handled by downstream notification/settlement worker hooks
         break;
     }
   }

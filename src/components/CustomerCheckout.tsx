@@ -108,22 +108,14 @@ export const CustomerCheckout: React.FC<Props> = ({
   const fetchBusiness = async () => {
     setLoadingBusiness(true);
     try {
-      const res = await fetch(`/api/checkout/info/${businessId}`);
-      if (!res.ok) throw new Error('Merchant not found');
+      const res = await fetch(`/api/checkout/info/${encodeURIComponent(businessId)}`);
+      if (!res.ok) throw new Error('Merchant storefront could not be loaded');
       const data = await res.json();
       setBusiness(data);
     } catch (e: any) {
       console.error(e);
-      // Fallback display
-      setBusiness({
-        businessId,
-        companyName: 'Accra Fresh Mart Ltd',
-        receiverName: 'Kwame Asante / Accra Fresh Mart',
-        category: 'supermarket',
-        network: 'MTN',
-        verificationStatus: 'verified',
-        isLiveEnabled: true,
-      });
+      setBusiness(null);
+      setErrorMsg(e?.message || 'Merchant not found.');
     } finally {
       setLoadingBusiness(false);
     }
@@ -316,10 +308,17 @@ export const CustomerCheckout: React.FC<Props> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-1 rounded-full border border-emerald-100 dark:border-emerald-800/40">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Verified Merchant</span>
-            </div>
+            {business?.verificationStatus === 'verified' && business?.isLiveEnabled ? (
+              <div className="flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-1 rounded-full border border-emerald-100 dark:border-emerald-800/40">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Verified Live Merchant</span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300 font-semibold bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1 rounded-full border border-amber-200/60 dark:border-amber-800/40">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>Sandbox Only</span>
+              </div>
+            )}
           </div>
 
           <div className="mt-3 flex items-center justify-between text-xs text-slate-500 pt-3 border-t border-slate-100 dark:border-slate-800/60">
@@ -358,6 +357,24 @@ export const CustomerCheckout: React.FC<Props> = ({
         {/* Active Payment Form or Result Receipt */}
         {!activeTransaction || activeTransaction.status === 'CREATED' || activeTransaction.status === 'PENDING' ? (
           <form onSubmit={handleStartPayment} className="p-6 space-y-6">
+            {isLiveMode && business && (business.verificationStatus !== 'verified' || !business.isLiveEnabled) && (
+              <div className="p-3.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/50 rounded-2xl text-xs text-amber-900 dark:text-amber-200 space-y-2">
+                <div className="font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>Live Processing Disabled for This Merchant</span>
+                </div>
+                <p className="text-[11px]">
+                  This merchant has not completed KYC verification and Live Mode activation. Switch to Test Sandbox Mode to run test payments.
+                </p>
+                <button
+                  type="button"
+                  onClick={toggleMode}
+                  className="w-full py-1.5 text-xs font-bold rounded-xl bg-amber-600 text-white hover:bg-amber-700 transition-colors"
+                >
+                  Switch to Test Sandbox Mode
+                </button>
+              </div>
+            )}
             {errorMsg && (
               <div className="p-3.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-2xl text-xs text-red-700 dark:text-red-400 space-y-2">
                 <div className="flex items-start gap-2">

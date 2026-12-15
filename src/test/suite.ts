@@ -11,6 +11,7 @@ import {
   verifyTotp,
   validateWebhookUrlSyntax,
   validateExternalUrlAsync,
+  isPrivateOrReservedIp,
   hashApiKey,
 } from '../server/security/crypto-utils.ts';
 import { mfaService } from '../server/security/mfa-service.ts';
@@ -20,6 +21,7 @@ import {
   storage,
   IdempotencyConflictError,
   InvalidStateTransitionError,
+  BusinessPolicyError,
 } from '../server/storage.ts';
 import { paymentGateway } from '../server/paystack.ts';
 import { stripHeaderCrlf, escapeHtml } from '../lib/google-workspace.ts';
@@ -722,6 +724,344 @@ export async function runSecurityTestSuite(): Promise<TestSuiteSummary> {
       status: 'FAILED',
       durationMs: 0,
       assertion: 'Email sanitization test failed.',
+      error: err.message,
+    });
+  }
+
+  // 15. F-01: Strict TEST vs LIVE Balance, Ledger & Settlement Isolation
+  try {
+    const tStart = Date.now();
+    const uniq = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const { business } = await storage.registerBusiness({
+      ownerName: 'Isolation Check Owner',
+      receiverName: 'Isolation Check Store',
+      email: `isolation.${uniq}@easytranz.test`,
+      companyName: `Isolation Store ${uniq}`,
+      businessType: 'limited_liability',
+      category: 'retail',
+      momoNumber: '0244112233',
+      network: 'MTN',
+      region: 'Greater Accra',
+      city: 'Accra',
+      address: 'Test Lane 1',
+      description: 'Security isolation verification merchant',
+      password: 'StrongPassword99!',
+    });
+
+    // Promote to verified + live-enabled so settlement tests isolate balance checks rather than KYC gates
+    storage.updateBusinessVerification(business.businessId, 'verified', 'sec_suite', {
+      enableLiveMode: true,
+      enablePayouts: true,
+      kycTier: 2,
+    });
+
+    const testTx = storage.createTransaction({
+      businessId: business.businessId,
+      amount: 25000,
+      currency: 'GHS',
+      channel: 'mtn_momo',
+      environment: 'test',
+      idempotencyKey: `sec_iso_${uniq}`,
+    });
+    storage.updateTransactionStatus(testTx.reference, 'SUCCESSFUL');
+
+    const refreshed = storage.getBusiness(business.businessId)!;
+    if (refreshed.testAvailableBalance <= 0) {
+      throw new Error('Completed TEST transaction failed to credit testAvailableBalance');
+    }
+    if (refreshed.liveAvailableBalance !== 0 || refreshed.availableBalance !== 0) {
+      throw new Error(
+        `TEST payment leaked into LIVE balance: liveAvailableBalance=${refreshed.liveAvailableBalance}, availableBalance=${refreshed.availableBalance}`
+      );
+    }
+
+    let testSettlementBlocked = false;
+    try {
+      await storage.requestSettlementAtomic({
+        businessId: business.businessId,
+        amount: 5000,
+        destinationAccount: refreshed.momoNumber,
+        type: 'momo',
+      });
+    } catch {
+      testSettlementBlocked = true;
+    }
+    if (!testSettlementBlocked) {
+      throw new Error('Settlement succeeded against sandbox test funds when liveAvailableBalance was 0');
+    }
+
+    results.push({
+      id: 'SEC-TEST-15',
+      name: 'Strict TEST vs LIVE Wallet & Settlement Isolation',
+      category: 'LEDGER',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: `Credited testAvailableBalance (${refreshed.testAvailableBalance}) while preserving liveAvailableBalance === 0 and blocking sandbox settlement.`,
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-15',
+      name: 'Strict TEST vs LIVE Wallet & Settlement Isolation',
+      category: 'LEDGER',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Failed TEST vs LIVE isolation verification.',
+      error: err.message,
+    });
+  }
+
+  // 16. F-14: Live Mode & Payout Gate Separation from KYC Review
+  try {
+    const tStart = Date.now();
+    const uniq = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const { business } = await storage.registerBusiness({
+      ownerName: 'Gate Separation Owner',
+      receiverName: 'Gate Separation Store',
+      email: `gatesep.${uniq}@easytranz.test`,
+      companyName: `Gate Sep Store ${uniq}`,
+      businessType: 'limited_liability',
+      category: 'retail',
+      momoNumber: '0244334455',
+      network: 'MTN',
+      region: 'Greater Accra',
+      city: 'Accra',
+      address: 'Test Lane 2',
+      description: 'KYC vs Live activation gate verification',
+      password: 'StrongPassword99!',
+    });
+
+    // 1) Pending merchant must be blocked from live checkout
+    let pendingLiveBlocked = false;
+    try {
+      storage.createTransaction({
+        businessId: business.businessId,
+        amount: 5000,
+        channel: 'mtn_momo',
+        environment: 'live',
+      });
+    } catch (e) {
+      if (e instanceof BusinessPolicyError) pendingLiveBlocked = true;
+    }
+    if (!pendingLiveBlocked) {
+      throw new Error('Pending merchant was allowed to initialize a LIVE transaction');
+    }
+
+    // 2) Approve KYC with enableLiveMode=false -> verified in sandbox only, still blocked from live payments
+    storage.updateBusinessVerification(business.businessId, 'verified', 'sec_suite', {
+      enableLiveMode: false,
+      enablePayouts: false,
+      kycTier: 2,
+    });
+    const kycOnlyBiz = storage.getBusiness(business.businessId)!;
+    if (storage.canBusinessAcceptLivePayments(kycOnlyBiz)) {
+      throw new Error('KYC-only approval prematurely enabled live payments despite enableLiveMode=false');
+    }
+
+    // 3) Explicit admin live activation enables live transactions
+    const liveRes = storage.setMerchantLiveMode(business.businessId, true, 'sec_suite', true);
+    if (!liveRes.success || !liveRes.business || !storage.canBusinessAcceptLivePayments(liveRes.business)) {
+      throw new Error('Explicit setMerchantLiveMode(true) failed to activate live acceptance');
+    }
+
+    results.push({
+      id: 'SEC-TEST-16',
+      name: 'Live Payment & Payout Activation Gate Separation',
+      category: 'COMPLIANCE',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: 'Enforced pending-KYC live rejection, KYC-verified sandbox restriction, and explicit admin live-mode toggle.',
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-16',
+      name: 'Live Payment & Payout Activation Gate Separation',
+      category: 'COMPLIANCE',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Failed live-mode gate separation test.',
+      error: err.message,
+    });
+  }
+
+  // 17. F-03 / F-05: Webhook Event Replay Deduplication & Duplicate Provider Reference Rejection
+  try {
+    const tStart = Date.now();
+    const uniq = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const dedupKey = `charge.success:evt_${uniq}`;
+
+    const firstAccept = await storage.consumeWebhookEventDurable(dedupKey, 'paystack', `ETX-TEST-${uniq}`);
+    const replayAccept = await storage.consumeWebhookEventDurable(dedupKey, 'paystack', `ETX-TEST-${uniq}`);
+    if (!firstAccept || replayAccept) {
+      throw new Error(`Webhook deduplication invariant violated (first=${firstAccept}, replay=${replayAccept})`);
+    }
+
+    const merchant = storage.getAllBusinesses()[0];
+    const sharedProviderRef = `PROV_REF_${uniq}`;
+    const txA = storage.createTransaction({
+      businessId: merchant.businessId,
+      amount: 1000,
+      channel: 'mtn_momo',
+      environment: 'test',
+    });
+    const txB = storage.createTransaction({
+      businessId: merchant.businessId,
+      amount: 1000,
+      channel: 'mtn_momo',
+      environment: 'test',
+    });
+
+    await storage.updateTransactionStatusAtomic(txA.reference, 'SUCCESSFUL', {
+      providerReference: sharedProviderRef,
+    });
+
+    let dupProviderRefBlocked = false;
+    try {
+      await storage.updateTransactionStatusAtomic(txB.reference, 'SUCCESSFUL', {
+        providerReference: sharedProviderRef,
+      });
+    } catch {
+      dupProviderRefBlocked = true;
+    }
+    if (!dupProviderRefBlocked) {
+      throw new Error('Reusing identical providerReference across distinct transactions was allowed');
+    }
+
+    results.push({
+      id: 'SEC-TEST-17',
+      name: 'Durable Webhook Replay Deduplication & Provider Reference Uniqueness',
+      category: 'INTEGRITY',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: 'Accepted initial webhook event once, dropped replay, and rejected duplicate providerReference settlement.',
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-17',
+      name: 'Durable Webhook Replay Deduplication & Provider Reference Uniqueness',
+      category: 'INTEGRITY',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Failed webhook deduplication / provider reference uniqueness test.',
+      error: err.message,
+    });
+  }
+
+  // 18. F-12 / F-16: TOTP Step Replay Prevention, 5-Attempt Lockout & 128-Bit Backup Code Rotation
+  try {
+    const tStart = Date.now();
+    const uid = `mfa_sec18_${Date.now()}`;
+    const enr = mfaService.initiateTotpEnrollment({
+      userId: uid,
+      userType: 'admin',
+      accountLabel: 'sec18@easytranz.internal',
+    });
+
+    // Check 128-bit backup code format: ETZ-8HEX-8HEX-8HEX-8HEX
+    if (!/^ETZ-[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}$/.test(enr.backupCodes[0])) {
+      throw new Error(`Backup code entropy format unexpected: ${enr.backupCodes[0]}`);
+    }
+
+    const codeNow = generateTotp(enr.secret);
+    const confirm = mfaService.confirmTotpEnrollment(uid, codeNow);
+    if (!confirm.success) {
+      throw new Error('Failed to confirm enrollment for TOTP replay check');
+    }
+
+    // Replaying the same TOTP within the same 30s time step must be rejected
+    const replayAttempt = mfaService.verifyMfaChallenge(uid, codeNow);
+    if (replayAttempt.success) {
+      throw new Error('TOTP code replay within the same 30-second window succeeded');
+    }
+
+    // Rotate backup codes & verify old backup code is invalidated
+    const oldBackup = enr.backupCodes[0];
+    const rotated = mfaService.regenerateBackupCodes(uid);
+    if (!rotated.success || !rotated.backupCodes || rotated.backupCodes.length !== 8) {
+      throw new Error('Failed to regenerate 128-bit backup codes');
+    }
+    const oldBackupUse = mfaService.verifyMfaChallenge(uid, oldBackup);
+    if (oldBackupUse.success) {
+      throw new Error('Old backup code remained valid after regeneration');
+    }
+
+    // Trigger 5-attempt MFA lockout (accounting for previous failures)
+    let lockedOut = false;
+    for (let i = 0; i < 6; i++) {
+      const attempt = mfaService.verifyMfaChallenge(uid, '000000');
+      if (attempt.error && attempt.error.toLowerCase().includes('locked')) {
+        lockedOut = true;
+        break;
+      }
+    }
+    mfaService.disableMfa(uid);
+    if (!lockedOut) {
+      throw new Error('MFA per-user 5-attempt lockout failed to trigger');
+    }
+
+    results.push({
+      id: 'SEC-TEST-18',
+      name: 'TOTP Step Replay Lock, 5-Failure MFA Lockout & 128-Bit Backup Rotation',
+      category: 'AUTHENTICATION',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: 'Blocked TOTP step replay, invalidated rotated 128-bit backup codes, and enforced 5-attempt MFA lockout.',
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-18',
+      name: 'TOTP Step Replay Lock, 5-Failure MFA Lockout & 128-Bit Backup Rotation',
+      category: 'AUTHENTICATION',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Failed TOTP replay / lockout / backup rotation check.',
+      error: err.message,
+    });
+  }
+
+  // 19. F-06: Expanded SSRF Matrix (IPv6 Loopback/ULA, IPv4-Mapped Hex, Zero-Net, nip.io)
+  try {
+    const tStart = Date.now();
+    const advancedSsrfTargets = [
+      'http://[::ffff:7f00:1]/',
+      'https://127.0.0.1.nip.io/hook',
+      'http://0.0.0.0/admin',
+      'http://[::1]/',
+      'http://[fd00::1]/',
+      'http://100.64.0.1/internal',
+      'https://10.0.0.1.sslip.io/cb',
+    ];
+
+    for (const url of advancedSsrfTargets) {
+      const syncCheck = validateWebhookUrlSyntax(url);
+      if (syncCheck.valid) {
+        throw new Error(`Expanded SSRF payload bypassed syntax filter: ${url}`);
+      }
+      const asyncCheck = await validateExternalUrlAsync(url);
+      if (asyncCheck.valid) {
+        throw new Error(`Expanded SSRF payload bypassed async resolver: ${url}`);
+      }
+    }
+
+    if (!isPrivateOrReservedIp('::ffff:7f00:1') || !isPrivateOrReservedIp('fd12:3456:789a::1')) {
+      throw new Error('isPrivateOrReservedIp failed to flag compact IPv4-mapped or IPv6 ULA literal');
+    }
+
+    results.push({
+      id: 'SEC-TEST-19',
+      name: 'Expanded SSRF Matrix (IPv6, IPv4-Mapped Hex, CGNAT & DNS Wildcards)',
+      category: 'NETWORK_SECURITY',
+      status: 'PASSED',
+      durationMs: Date.now() - tStart,
+      assertion: `Blocked all ${advancedSsrfTargets.length} advanced SSRF probes including ::ffff:7f00:1, fd00::1, 0.0.0.0, and nip.io/sslip.io.`,
+    });
+  } catch (err: any) {
+    results.push({
+      id: 'SEC-TEST-19',
+      name: 'Expanded SSRF Matrix (IPv6, IPv4-Mapped Hex, CGNAT & DNS Wildcards)',
+      category: 'NETWORK_SECURITY',
+      status: 'FAILED',
+      durationMs: 0,
+      assertion: 'Failed expanded SSRF matrix check.',
       error: err.message,
     });
   }

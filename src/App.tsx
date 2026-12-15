@@ -25,6 +25,10 @@ export default function App() {
     businessId: string;
     email?: string;
   } | null>(null);
+  const [merchantStats, setMerchantStats] = useState<{
+    totalVolumeGhs: string;
+    transactionCount: number;
+  } | null>(null);
 
   // Parse path or non-sensitive registration redirect on initial load
   useEffect(() => {
@@ -95,8 +99,16 @@ export default function App() {
         businessId: business.businessId,
         email: business.email,
       });
+      setMerchantStats((prev) => ({
+        totalVolumeGhs: ((business.totalVolume || 0) / 100).toLocaleString('en-US', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }),
+        transactionCount: prev?.transactionCount || 0,
+      }));
     } else {
       setActiveBusinessSession(null);
+      setMerchantStats(null);
     }
   };
 
@@ -145,6 +157,7 @@ export default function App() {
             currentBusinessId={currentBusinessId}
             authToken={merchantToken}
             onAuthChange={handleMerchantAuthChange}
+            onStatsChange={setMerchantStats}
             onSelectBusiness={handleSelectBusiness}
             onOpenCheckout={(bId) => handleOpenCheckout(bId)}
             onOpenRegisterBusiness={() => setShowRegisterModal(true)}
@@ -174,6 +187,8 @@ export default function App() {
             <GoogleWorkspacePanel
               businessId={currentBusinessId}
               companyName={activeBusinessSession?.companyName}
+              totalVolumeGhs={merchantStats?.totalVolumeGhs}
+              transactionCount={merchantStats?.transactionCount}
             />
           </div>
         )}

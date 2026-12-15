@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { AuthSession } from '../../types/index.ts';
+import { dbRepository, PersistedSessionRecord } from '../../db/repository.ts';
 
 export type UserRole = 'merchant' | 'developer' | 'admin';
 
@@ -29,8 +30,8 @@ interface InternalSessionRecord extends AuthSession {
   tokenHash: string;
 }
 
-const MAX_IDLE_MS = 30 * 60 * 1000; // 30 mins idle timeout
-const MAX_ABSOLUTE_MS = 8 * 60 * 60 * 1000; // 8 hours absolute session lifetime
+const MAX_IDLE_MS = 30 * 60 * 1000;
+const MAX_ABSOLUTE_MS = 8 * 60 * 60 * 1000;
 
 function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -77,6 +78,7 @@ export class SessionManager {
 
     this.sessions.set(sessionId, record);
     this.tokenHashToSessionId.set(tokenHash, sessionId);
+    dbRepository.queuePersistSession(record);
 
     this.logSecurityEvent({
       userId: params.userId,
@@ -94,6 +96,28 @@ export class SessionManager {
     return pub;
   }
 
+  private evaluateRecord(session: InternalSessionRecord): AuthSession | null {
+    if (session.revoked) return null;
+    const now = Date.now();
+    if (now > new Date(session.expiresAt).getTime()) {
+      this.revokeSession(session.sessionId, 'Absolute timeout reached');
+      return null;
+    }
+
+    const lastActive = new Date(session.lastActivityAt).getTime();
+    if (now - lastActive > MAX_IDLE_MS) {
+      this.revokeSession(session.sessionId, 'Inactivity timeout reached (30 mins)');
+      return null;
+    }
+
+    const prevActivityMs = lastActive;
+    session.lastActivityAt = new Date().toISOString();
+    if (now - prevActivityMs > 60_000) {
+      dbRepository.queuePersistSession(session);
+    }
+    return this.toPublicSession(session);
+  }
+
   public validateSession(token: string): AuthSession | null {
     if (!token || !token.startsWith('etz_sess_')) return null;
 
@@ -102,22 +126,31 @@ export class SessionManager {
     if (!sessionId) return null;
 
     const session = this.sessions.get(sessionId);
-    if (!session || session.revoked) return null;
+    if (!session) return null;
+    return this.evaluateRecord(session);
+  }
 
-    const now = Date.now();
-    if (now > new Date(session.expiresAt).getTime()) {
-      this.revokeSession(sessionId, 'Absolute timeout reached');
-      return null;
+  /**
+   * Authoritative multi-instance session validation that falls back to PostgreSQL on local cache miss (F-03, F-17)
+   */
+  public async validateSessionAsync(token: string): Promise<AuthSession | null> {
+    if (!token || !token.startsWith('etz_sess_')) return null;
+
+    const tokenHash = hashSessionToken(token);
+    const cachedId = this.tokenHashToSessionId.get(tokenHash);
+    if (cachedId) {
+      const local = this.sessions.get(cachedId);
+      if (local) {
+        return this.evaluateRecord(local);
+      }
     }
 
-    const lastActive = new Date(session.lastActivityAt).getTime();
-    if (now - lastActive > MAX_IDLE_MS) {
-      this.revokeSession(sessionId, 'Inactivity timeout reached (30 mins)');
-      return null;
-    }
+    const persisted = await dbRepository.getSessionByTokenHash(tokenHash);
+    if (!persisted || persisted.revoked) return null;
 
-    session.lastActivityAt = new Date().toISOString();
-    return this.toPublicSession(session);
+    this.sessions.set(persisted.sessionId, persisted);
+    this.tokenHashToSessionId.set(persisted.tokenHash, persisted.sessionId);
+    return this.evaluateRecord(persisted);
   }
 
   public markMfaVerified(sessionId: string): boolean {
@@ -125,6 +158,7 @@ export class SessionManager {
     if (!session || session.revoked) return false;
     session.mfaVerified = true;
     session.lastActivityAt = new Date().toISOString();
+    dbRepository.queuePersistSession(session);
     this.logSecurityEvent({
       userId: session.userId,
       eventType: 'MFA_VERIFIED',
@@ -137,10 +171,14 @@ export class SessionManager {
 
   public revokeSession(sessionId: string, reason = 'Manual revocation'): boolean {
     const session = this.sessions.get(sessionId);
-    if (!session) return false;
+    if (!session) {
+      dbRepository.queueRevokeSessionById(sessionId);
+      return false;
+    }
 
     session.revoked = true;
     this.tokenHashToSessionId.delete(session.tokenHash);
+    dbRepository.queuePersistSession(session);
 
     this.logSecurityEvent({
       userId: session.userId,
@@ -161,6 +199,7 @@ export class SessionManager {
         count++;
       }
     }
+    dbRepository.queueRevokeAllSessions(userId, exceptSessionId);
 
     if (count > 0) {
       this.logSecurityEvent({
@@ -220,6 +259,18 @@ export class SessionManager {
       if (session.revoked || now > expiresAt || now - lastActive > MAX_IDLE_MS) {
         this.sessions.delete(id);
         this.tokenHashToSessionId.delete(session.tokenHash);
+      }
+    }
+  }
+
+  public hydrateFromDb(persisted: PersistedSessionRecord[]): void {
+    const now = Date.now();
+    for (const rec of persisted) {
+      const expiresAt = new Date(rec.expiresAt).getTime();
+      const lastActive = new Date(rec.lastActivityAt).getTime();
+      if (!rec.revoked && now <= expiresAt && now - lastActive <= MAX_IDLE_MS) {
+        this.sessions.set(rec.sessionId, rec);
+        this.tokenHashToSessionId.set(rec.tokenHash, rec.sessionId);
       }
     }
   }

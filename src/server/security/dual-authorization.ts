@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { dbRepository } from '../../db/repository.ts';
 
 export type DualAuthActionType =
   | 'SETTLEMENT_OVER_THRESHOLD'
@@ -29,26 +30,27 @@ class DualAuthorizationManager {
   private requests: Map<string, PendingAuthorizationRequest> = new Map();
 
   constructor() {
-    // Seed sample pending dual auth request for review showcase
-    const sampleId = 'auth_req_seed_01';
-    this.requests.set(sampleId, {
-      id: sampleId,
-      actionType: 'SETTLEMENT_OVER_THRESHOLD',
-      title: 'High-Value Settlement Payout: GH₵18,500.00',
-      description: 'Accra Fresh Mart Ltd requested settlement exceeding GH₵10,000 single payout threshold.',
-      initiatorId: 'admin_sys_01',
-      initiatorName: 'Platform Administrator',
-      initiatorEmail: 'admin@easytranz.internal',
-      payload: {
-        businessId: 'ETZ-GH-8F29K7X4',
-        amount: 1850000,
-        currency: 'GHS',
-        destinationAccount: '0244123456 (MTN MoMo)',
-      },
-      status: 'PENDING',
-      createdAt: new Date(Date.now() - 2 * 3600000).toISOString(),
-      expiresAt: new Date(Date.now() + 22 * 3600000).toISOString(),
-    });
+    if (process.env.NODE_ENV !== 'production') {
+      const sampleId = 'auth_req_seed_01';
+      this.requests.set(sampleId, {
+        id: sampleId,
+        actionType: 'SETTLEMENT_OVER_THRESHOLD',
+        title: 'Sandbox Review Request: High-Value Payout Verification',
+        description: 'Sample dual-authorization review record for non-production environment.',
+        initiatorId: 'admin_sys_01',
+        initiatorName: 'Platform Administrator',
+        initiatorEmail: 'admin@easytranz.internal',
+        payload: {
+          businessId: 'ETZ-GH-8F29K7X4',
+          amount: 1850000,
+          currency: 'GHS',
+          destinationAccount: '0244••••56 (MTN MoMo)',
+        },
+        status: 'PENDING',
+        createdAt: new Date(Date.now() - 2 * 3600000).toISOString(),
+        expiresAt: new Date(Date.now() + 22 * 3600000).toISOString(),
+      });
+    }
   }
 
   public createRequest(params: {
@@ -62,7 +64,7 @@ class DualAuthorizationManager {
   }): PendingAuthorizationRequest {
     const id = `auth_req_${crypto.randomBytes(12).toString('hex')}`;
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000); // 24 hours expiry
+    const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
 
     const req: PendingAuthorizationRequest = {
       id,
@@ -79,6 +81,7 @@ class DualAuthorizationManager {
     };
 
     this.requests.set(id, req);
+    dbRepository.queuePersistDualAuthRequest(req);
     return req;
   }
 
@@ -95,9 +98,6 @@ class DualAuthorizationManager {
     );
   }
 
-  /**
-   * Approves a request with separation-of-duties check: Initiator cannot be Approver.
-   */
   public approveRequest(params: {
     requestId: string;
     approverId: string;
@@ -107,7 +107,6 @@ class DualAuthorizationManager {
     if (!req) return { success: false, error: 'Request not found' };
     if (req.status !== 'PENDING') return { success: false, error: `Request already resolved: ${req.status}` };
 
-    // Enforce Two-Person / Four-Eyes Principle unconditionally across all environments
     if (req.initiatorId === params.approverId) {
       return {
         success: false,
@@ -120,6 +119,7 @@ class DualAuthorizationManager {
     req.approverName = params.approverName;
     req.resolvedAt = new Date().toISOString();
     this.requests.set(req.id, req);
+    dbRepository.queuePersistDualAuthRequest(req);
 
     return { success: true, request: req };
   }
@@ -140,8 +140,19 @@ class DualAuthorizationManager {
     req.rejectionReason = params.reason;
     req.resolvedAt = new Date().toISOString();
     this.requests.set(req.id, req);
+    dbRepository.queuePersistDualAuthRequest(req);
 
     return { success: true, request: req };
+  }
+
+  public hydrateFromDb(rows: PendingAuthorizationRequest[]): void {
+    if (!rows || rows.length === 0) return;
+    if (process.env.NODE_ENV === 'production') {
+      this.requests.clear();
+    }
+    for (const r of rows) {
+      this.requests.set(r.id, r);
+    }
   }
 }
 

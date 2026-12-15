@@ -32,9 +32,24 @@ export interface Business {
   description: string;
   verificationStatus: VerificationStatus;
   isLiveEnabled: boolean;
-  totalVolume: number; // in pesewas
-  availableBalance: number; // in pesewas
-  pendingBalance: number; // in pesewas
+  payoutEnabled?: boolean;
+  kycTier?: 1 | 2 | 3;
+  approvedBy?: string;
+  approvedAt?: string;
+  liveEnabledBy?: string;
+  liveEnabledAt?: string;
+  // Strictly isolated LIVE balances (pesewas)
+  liveTotalVolume: number;
+  liveAvailableBalance: number;
+  livePendingBalance: number;
+  // Strictly isolated TEST sandbox balances (pesewas) - NEVER withdrawable or mixed with live funds
+  testTotalVolume: number;
+  testAvailableBalance: number;
+  testPendingBalance: number;
+  // Compatibility aliases strictly equal to live balances only
+  totalVolume: number; // liveTotalVolume in pesewas
+  availableBalance: number; // liveAvailableBalance in pesewas
+  pendingBalance: number; // livePendingBalance in pesewas
   qrToken: string;
   qrUrl: string;
   passwordHash?: string;
@@ -49,6 +64,8 @@ export interface Transaction {
   companyName: string;
   receiverName: string;
   amount: number; // in pesewas (100 pesewas = 1 GHS)
+  feeAmount?: number; // in pesewas
+  netAmount?: number; // in pesewas
   currency: 'GHS' | 'USD';
   channel: PaymentChannel;
   customerName?: string;
@@ -101,7 +118,8 @@ export interface AdminUser {
   id: string;
   email: string;
   name: string;
-  role: 'super_admin' | 'compliance_admin';
+  role: 'super_admin' | 'compliance_admin' | 'operations_admin' | 'support_admin';
+  mustEnrollMfa?: boolean;
   lastLoginAt?: string;
 }
 
@@ -160,11 +178,14 @@ export interface WebhookDelivery {
 export interface Settlement {
   id: string;
   businessId: string;
-  amount: number;
+  amount: number; // integer pesewas
   currency: 'GHS';
+  environment: EnvironmentMode;
   destinationAccount: string;
   destinationType: 'momo' | 'bank';
   status: 'pending' | 'processed' | 'failed';
+  idempotencyKey?: string;
+  providerTransferCode?: string;
   requiresDualAuth?: boolean;
   dualAuthRequestId?: string;
   approverName?: string;
@@ -195,7 +216,7 @@ export interface AuditLog {
 
 export interface CheckoutSessionInit {
   businessId: string;
-  amount?: number; // optional, can be entered by customer if scanning QR
+  amount?: number;
   currency?: 'GHS' | 'USD';
   reference?: string;
   customer?: {

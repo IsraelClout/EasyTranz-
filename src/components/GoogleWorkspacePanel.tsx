@@ -37,9 +37,26 @@ import {
   GoogleDriveFile,
 } from '../lib/google-workspace.ts';
 
-export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?: string }> = ({
+const isSafeHttpUrl = (rawUrl?: string | null): boolean => {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+};
+
+export const GoogleWorkspacePanel: React.FC<{
+  businessId?: string;
+  companyName?: string;
+  totalVolumeGhs?: string;
+  transactionCount?: number;
+}> = ({
   businessId = 'ETZ-GH-8F29K7X4',
   companyName = 'Accra Fresh Mart Ltd',
+  totalVolumeGhs = '0.00',
+  transactionCount = 0,
 }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
@@ -122,7 +139,14 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
     await logout();
     setCurrentUser(null);
     setToken(null);
-    setFeedbackMsg({ type: 'success', text: 'Signed out of Google Workspace.' });
+    setDriveFiles([]);
+    setWorkspaceHistory([]);
+    setCreatedDocUrl(null);
+    setCreatedFormUrl(null);
+    setCreatedFormId(null);
+    setFormResponses([]);
+    setConfirmDialog(null);
+    setFeedbackMsg({ type: 'success', text: 'Signed out of Google Workspace and revoked active session.' });
   };
 
   const loadDriveFiles = async () => {
@@ -302,8 +326,8 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
         title: `EasyTranz Settlement — ${companyName} (${new Date().toLocaleDateString()})`,
         merchantName: companyName,
         businessId,
-        totalVolumeGhs: '48,500.00',
-        transactionCount: 142,
+        totalVolumeGhs,
+        transactionCount,
         statementDate: new Date().toLocaleDateString(),
       },
     });
@@ -316,7 +340,7 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
       actionType: 'upload_drive',
       payload: {
         filename: `EasyTranz_Statement_${businessId}_${Date.now()}.txt`,
-        content: `EASYTRANZ FINANCIAL STATEMENT\nMerchant: ${companyName} (${businessId})\nDate: ${new Date().toISOString()}\nStatus: SETTLED & VERIFIED\nVolume: GH₵ 48,500.00\nTransactions: 142\nLedger: INVARIANT BALANCED`,
+        content: `EASYTRANZ FINANCIAL STATEMENT\nMerchant: ${companyName} (${businessId})\nDate: ${new Date().toISOString()}\nStatus: SETTLED & VERIFIED\nVolume: GH₵ ${totalVolumeGhs}\nTransactions: ${transactionCount}\nLedger: INVARIANT BALANCED`,
       },
     });
   };
@@ -378,7 +402,7 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
                 Google Workspace Integration Hub
               </h2>
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300 border border-blue-200/50">
-                Docs · Drive · Gmail · Forms
+                Docs · Drive (App Files) · Gmail Send · Forms · Least-Privilege
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
@@ -551,7 +575,7 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
                 </button>
               </div>
 
-              {createdDocUrl && (
+              {createdDocUrl && isSafeHttpUrl(createdDocUrl) && (
                 <div className="p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/40 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 text-xs text-blue-900 dark:text-blue-200">
                     <CheckCircle2 className="w-5 h-5 text-blue-600 shrink-0" />
@@ -574,7 +598,7 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
                 <ul className="list-disc list-inside space-y-1 text-slate-500 text-[11px]">
                   <li>Header: EasyTranz Financial Settlement Statement (Bank of Ghana Guidelines)</li>
                   <li>Merchant Profile: {companyName} ({businessId})</li>
-                  <li>Audited Totals: Volume (GH₵ 48,500.00), Transactions (142 completed)</li>
+                  <li>Audited Totals: Volume (GH₵ {totalVolumeGhs}), Transactions ({transactionCount} recorded)</li>
                   <li>Invariants: Double-entry ledger reconciliation certification</li>
                 </ul>
               </div>
@@ -637,7 +661,7 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
                           ID: {file.id} · {file.mimeType}
                         </p>
                       </div>
-                      {file.webViewLink && (
+                      {isSafeHttpUrl(file.webViewLink) && (
                         <a
                           href={file.webViewLink}
                           target="_blank"
@@ -745,7 +769,7 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
                 </button>
               </div>
 
-              {createdFormUrl && (
+              {createdFormUrl && isSafeHttpUrl(createdFormUrl) && (
                 <div className="p-4 rounded-2xl bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-900/40 space-y-3">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2 text-xs text-purple-900 dark:text-purple-200 font-bold">
@@ -823,7 +847,7 @@ export const GoogleWorkspacePanel: React.FC<{ businessId?: string; companyName?:
                       </div>
                       <p className="text-[10px] font-mono text-slate-400 truncate mt-0.5">{item.resourceId}</p>
                     </div>
-                    {item.url && (
+                    {isSafeHttpUrl(item.url) && (
                       <a
                         href={item.url}
                         target="_blank"

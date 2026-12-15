@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   CreditCard,
   Building2,
@@ -39,10 +39,23 @@ export const Navbar: React.FC<Props> = ({
   activeBusinessSession,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [showNotifications, setShowNotifications] = useState(false);
+  const notifRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (notifRef.current && !notifRef.current.contains(event.target as Node)) {
+        setShowNotifications(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
 
   const handleNavClick = (view: 'home' | 'business' | 'developer' | 'checkout' | 'admin' | 'workspace') => {
     onChangeView(view);
     setMobileMenuOpen(false);
+    setShowNotifications(false);
   };
 
   return (
@@ -120,13 +133,84 @@ export const Navbar: React.FC<Props> = ({
 
         {/* Zone 3: Actions & Mobile Hamburger */}
         <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
-          {/* Notification Bell with Mint Dot (Matching Vantage UI) */}
-          <div
-            className="relative p-2 rounded-full bg-slate-100/80 dark:bg-slate-800/80 hover:bg-slate-200/80 dark:hover:bg-slate-700/80 border border-slate-200/60 dark:border-slate-700/60 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
-            title="System & Payment Notifications Active"
-          >
-            <Bell className="w-4 h-4" />
-            <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-500 border border-white dark:border-slate-800" />
+          {/* Interactive Notification Bell */}
+          <div className="relative" ref={notifRef}>
+            <button
+              type="button"
+              onClick={() => setShowNotifications((prev) => !prev)}
+              className="relative p-2 rounded-full bg-slate-100/80 dark:bg-slate-800/80 hover:bg-slate-200/80 dark:hover:bg-slate-700/80 border border-slate-200/60 dark:border-slate-700/60 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+              title="Notifications & Environment"
+              aria-expanded={showNotifications}
+            >
+              <Bell className="w-4 h-4" />
+              <span
+                className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full border border-white dark:border-slate-800 ${
+                  environment === 'live' ? 'bg-emerald-500' : 'bg-amber-500'
+                }`}
+              />
+            </button>
+
+            {showNotifications && (
+              <div className="absolute right-0 mt-2 w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl p-4 space-y-3 z-50 text-xs">
+                <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
+                  <span className="font-bold text-slate-900 dark:text-white">Notifications &amp; Alerts</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
+                      environment === 'live'
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                        : 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                    }`}
+                  >
+                    {environment}
+                  </span>
+                </div>
+
+                <div className="space-y-2 text-[11px] text-slate-600 dark:text-slate-300">
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-700/60">
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {environment === 'live' ? 'Production Settlement Mode' : 'Test Sandbox Mode Active'}
+                    </div>
+                    <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+                      {environment === 'live'
+                        ? 'Real-money transactions and Paystack / MoMo settlement channels enabled.'
+                        : 'Simulated mobile money prompts and sandbox webhook dispatch active.'}
+                    </p>
+                  </div>
+
+                  {activeBusinessSession ? (
+                    <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/60 dark:border-emerald-800/40">
+                      <div className="font-semibold text-emerald-800 dark:text-emerald-300">
+                        Signed in: {activeBusinessSession.companyName}
+                      </div>
+                      <p className="text-emerald-700/80 dark:text-emerald-400/80 font-mono text-[10px] mt-0.5">
+                        {activeBusinessSession.businessId}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 text-slate-500">
+                      Sign in to the Merchant Portal to configure SMS &amp; WhatsApp alert channels and submit KYC.
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => handleNavClick('business')}
+                    className="py-1.5 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-[11px] text-center transition-colors"
+                  >
+                    Merchant Alerts
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNavClick('workspace')}
+                    className="py-1.5 px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-[11px] text-center transition-colors"
+                  >
+                    Workspace Hub
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Environment Mode Toggle */}

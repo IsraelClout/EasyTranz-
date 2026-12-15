@@ -22,6 +22,7 @@ export interface PaystackVerifyResponse {
     channel: string;
     gateway_response: string;
     paid_at: string;
+    metadata?: Record<string, any>;
     customer: {
       email: string;
       phone?: string;
@@ -29,27 +30,58 @@ export interface PaystackVerifyResponse {
   };
 }
 
-export class PaymentProviderGateway {
-  private secretKey: string;
-  private publicKey: string;
-  private webhookSecret: string;
+export interface PaystackTransferResponse {
+  status: boolean;
+  message: string;
+  data?: {
+    transfer_code: string;
+    reference: string;
+    status: string;
+    recipient_code?: string;
+  };
+}
 
-  constructor() {
-    this.secretKey = process.env.PAYSTACK_SECRET_KEY || '';
-    this.publicKey = process.env.PAYSTACK_PUBLIC_KEY || '';
-    this.webhookSecret = process.env.PAYSTACK_WEBHOOK_SECRET || this.secretKey;
+export interface PaystackRefundResponse {
+  status: boolean;
+  message: string;
+  data?: {
+    id: string | number;
+    status: string;
+    amount: number;
+    currency: string;
+  };
+}
+
+export class PaymentProviderGateway {
+  private get secretKey(): string {
+    return process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+  }
+
+  private get publicKey(): string {
+    return process.env.PAYSTACK_PUBLIC_KEY?.trim() || '';
+  }
+
+  private get webhookSecret(): string {
+    return process.env.PAYSTACK_WEBHOOK_SECRET?.trim() || this.secretKey;
   }
 
   public isConfigured(): boolean {
     return Boolean(this.secretKey && this.secretKey.startsWith('sk_'));
   }
 
+  public isLiveKeyConfigured(): boolean {
+    return Boolean(this.secretKey && this.secretKey.startsWith('sk_live_'));
+  }
+
   public getGatewayStatus() {
     return {
       isConfigured: this.isConfigured(),
+      isLiveKeyConfigured: this.isLiveKeyConfigured(),
       hasSecretKey: Boolean(this.secretKey),
       hasPublicKey: Boolean(this.publicKey),
       hasWebhookSecret: Boolean(this.webhookSecret),
+      transfersSupported: true,
+      refundsSupported: true,
       provider: 'Paystack Payment Gateway (Ghana MoMo & Bank Cards)',
       supportedCurrencies: ['GHS', 'USD', 'NGN'],
       supportedChannels: ['mtn_momo', 'telecel_cash', 'at_money', 'card'],
@@ -57,10 +89,6 @@ export class PaymentProviderGateway {
     };
   }
 
-  /**
-   * Initializes a transaction with Paystack for live real-money processing,
-   * or produces a sandbox checkout session in test mode.
-   */
   public async initializeTransaction(params: {
     reference: string;
     amount: number; // in pesewas
@@ -78,7 +106,13 @@ export class PaymentProviderGateway {
         return {
           status: false,
           message:
-            'Live payment gateway credentials (PAYSTACK_SECRET_KEY) are not configured. Configure your live API keys in the server environment or use Test Sandbox Mode for simulation.',
+            'Live payment gateway credentials (PAYSTACK_SECRET_KEY) are not configured. Use Test Sandbox Mode or configure live Paystack credentials.',
+        };
+      }
+      if (process.env.NODE_ENV === 'production' && !this.isLiveKeyConfigured()) {
+        return {
+          status: false,
+          message: 'Live production transactions require a live Paystack secret key (sk_live_).',
         };
       }
 
@@ -91,13 +125,14 @@ export class PaymentProviderGateway {
           },
           body: JSON.stringify({
             reference: params.reference,
-            amount: params.amount,
+            amount: Math.round(params.amount),
             email: params.email,
             currency: params.currency || 'GHS',
             callback_url: params.callback_url,
             channels: params.channels || ['card', 'mobile_money'],
             metadata: params.metadata,
           }),
+          signal: AbortSignal.timeout(10000),
         });
 
         const data = (await response.json()) as PaystackInitResponse;
@@ -109,15 +144,14 @@ export class PaymentProviderGateway {
         }
         return data;
       } catch (error: any) {
-        console.error('Paystack initialization network error:', error);
+        console.error('Paystack initialization network error:', error?.message || error);
         return {
           status: false,
-          message: `Network error connecting to payment gateway: ${error.message}`,
+          message: 'Unable to reach live payment gateway provider.',
         };
       }
     }
 
-    // Sandbox Test Simulator
     const accessCode = `sim_acc_${crypto.randomBytes(8).toString('hex')}`;
     return {
       status: true,
@@ -131,9 +165,8 @@ export class PaymentProviderGateway {
   }
 
   /**
-   * Authoritatively verifies a transaction reference against Paystack in live mode,
-   * or against sandbox simulator state in test mode.
-   * NEVER marks an unverified live payment successful.
+   * Authoritatively verifies a transaction reference against Paystack in live mode.
+   * Never fabricates amounts or statuses for live transactions (F-01).
    */
   public async verifyTransaction(
     reference: string,
@@ -157,20 +190,20 @@ export class PaymentProviderGateway {
             headers: {
               Authorization: `Bearer ${this.secretKey}`,
             },
+            signal: AbortSignal.timeout(10000),
           }
         );
         const data = (await response.json()) as PaystackVerifyResponse;
         return data;
       } catch (err: any) {
-        console.error('Paystack verification network error:', err);
+        console.error('Paystack verification network error:', err?.message || err);
         return {
           status: false,
-          message: `Payment gateway verification failed: ${err.message}`,
+          message: 'Payment gateway verification request failed.',
         };
       }
     }
 
-    // Deterministic test mode verification response (never invokes live clearing)
     return {
       status: true,
       message: 'Sandbox transaction verified',
@@ -178,7 +211,7 @@ export class PaymentProviderGateway {
         id: crypto.randomInt(100000, 999999),
         status: 'success',
         reference,
-        amount: 10000,
+        amount: 0,
         currency: 'GHS',
         channel: 'mobile_money',
         gateway_response: 'Approved by Telco Network (Sandbox Test Approval)',
@@ -190,10 +223,182 @@ export class PaymentProviderGateway {
     };
   }
 
-  /**
-   * Validates Paystack Webhook HMAC SHA512 signature using constant-time comparison.
-   * Fail-closed: rejects missing secrets or missing/malformed signatures in all environments.
-   */
+  public async createTransferRecipient(params: {
+    name: string;
+    accountNumber: string;
+    type: 'momo' | 'bank';
+    bankCode?: string;
+    network?: 'MTN' | 'Telecel' | 'AT';
+    currency?: string;
+    environment?: 'test' | 'live';
+  }): Promise<{ status: boolean; recipientCode?: string; message: string }> {
+    const isLive = params.environment === 'live';
+    if (!this.isConfigured()) {
+      if (isLive) {
+        return { status: false, message: 'Live transfer recipient requires PAYSTACK_SECRET_KEY configuration.' };
+      }
+      return {
+        status: true,
+        recipientCode: `RCP_SIM_${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+        message: 'Sandbox transfer recipient created',
+      };
+    }
+
+    const momoBankCode =
+      params.network === 'Telecel' ? 'VOD' : params.network === 'AT' ? 'ATL' : 'MTN';
+
+    try {
+      const response = await fetch('https://api.paystack.co/transferrecipient', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.secretKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: params.type === 'momo' ? 'mobile_money' : 'ghipss',
+          name: params.name,
+          account_number: params.accountNumber,
+          bank_code: params.type === 'momo' ? momoBankCode : (params.bankCode || 'GH010100'),
+          currency: params.currency || 'GHS',
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const json = (await response.json()) as any;
+      if (!response.ok || !json.status) {
+        return { status: false, message: json.message || 'Failed to create transfer recipient.' };
+      }
+      return {
+        status: true,
+        recipientCode: json.data?.recipient_code,
+        message: json.message || 'Transfer recipient created',
+      };
+    } catch {
+      return { status: false, message: 'Paystack recipient service unavailable.' };
+    }
+  }
+
+  public async initiateTransfer(params: {
+    amount: number; // pesewas
+    reference: string;
+    name: string;
+    accountNumber: string;
+    type: 'momo' | 'bank';
+    network?: 'MTN' | 'Telecel' | 'AT';
+    reason: string;
+    environment?: 'test' | 'live';
+  }): Promise<PaystackTransferResponse> {
+    const isLive = params.environment === 'live';
+
+    if (!this.isConfigured()) {
+      if (isLive) {
+        return {
+          status: false,
+          message: 'Live settlement transfers require PAYSTACK_SECRET_KEY configuration.',
+        };
+      }
+      return {
+        status: true,
+        message: 'Sandbox settlement transfer queued',
+        data: {
+          transfer_code: `TRF_SIM_${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+          reference: params.reference,
+          status: 'success',
+        },
+      };
+    }
+
+    const recipientRes = await this.createTransferRecipient({
+      name: params.name,
+      accountNumber: params.accountNumber,
+      type: params.type,
+      network: params.network,
+      environment: params.environment,
+    });
+
+    if (!recipientRes.status || !recipientRes.recipientCode) {
+      return { status: false, message: recipientRes.message };
+    }
+
+    try {
+      const response = await fetch('https://api.paystack.co/transfer', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.secretKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          source: 'balance',
+          amount: Math.round(params.amount),
+          recipient: recipientRes.recipientCode,
+          reference: params.reference,
+          reason: params.reason,
+          currency: 'GHS',
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const json = (await response.json()) as PaystackTransferResponse;
+      if (!response.ok || !json.status) {
+        return { status: false, message: json.message || 'Transfer rejected by payment provider.' };
+      }
+      return json;
+    } catch {
+      return { status: false, message: 'Paystack transfer service unavailable.' };
+    }
+  }
+
+  public async initiateRefund(params: {
+    transactionReference: string;
+    amount: number; // pesewas
+    currency?: string;
+    reason?: string;
+    environment?: 'test' | 'live';
+  }): Promise<PaystackRefundResponse> {
+    const isLive = params.environment === 'live';
+
+    if (!this.isConfigured()) {
+      if (isLive) {
+        return {
+          status: false,
+          message: 'Live transaction refunds require PAYSTACK_SECRET_KEY configuration.',
+        };
+      }
+      return {
+        status: true,
+        message: 'Sandbox refund processed',
+        data: {
+          id: `RFND_SIM_${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+          status: 'processed',
+          amount: params.amount,
+          currency: params.currency || 'GHS',
+        },
+      };
+    }
+
+    try {
+      const response = await fetch('https://api.paystack.co/refund', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.secretKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          transaction: params.transactionReference,
+          amount: Math.round(params.amount),
+          currency: params.currency || 'GHS',
+          merchant_note: params.reason || 'EasyTranz merchant refund',
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const json = (await response.json()) as PaystackRefundResponse;
+      if (!response.ok || !json.status) {
+        return { status: false, message: json.message || 'Refund declined by payment provider.' };
+      }
+      return json;
+    } catch {
+      return { status: false, message: 'Paystack refund service unavailable.' };
+    }
+  }
+
   public verifyWebhookSignature(payload: string | Buffer, signature: string | undefined): boolean {
     if (!this.webhookSecret || !signature || typeof signature !== 'string') {
       return false;
@@ -214,12 +419,10 @@ export class PaymentProviderGateway {
       }
 
       return crypto.timingSafeEqual(expectedBuf, signatureBuf);
-    } catch (e) {
-      console.error('Error validating webhook signature:', e);
+    } catch {
       return false;
     }
   }
 }
 
 export const paymentGateway = new PaymentProviderGateway();
-

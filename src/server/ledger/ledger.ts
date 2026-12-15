@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import { dbRepository } from '../../db/repository.ts';
+import type { EnvironmentMode } from '../../types/index.ts';
 
 export type AccountCategory = 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE';
 
@@ -61,6 +63,7 @@ export interface JournalLine {
 export interface JournalEntry {
   id: string;
   reference: string;
+  environment: EnvironmentMode;
   entryType: 'PAYMENT_COLLECTION' | 'SETTLEMENT_PAYOUT' | 'REFUND_REVERSAL' | 'FEE_ASSESSMENT';
   description: string;
   currency: 'GHS' | 'USD';
@@ -68,13 +71,14 @@ export interface JournalEntry {
   postedAt: string;
   reversedByEntryId?: string;
   reversalOfEntryId?: string;
-  hash: string; // Chained cryptographic tamper-evident hash
+  hash: string;
   previousHash: string;
 }
 
 export interface TrialBalance {
   asOf: string;
   currency: string;
+  environment?: EnvironmentMode | 'all';
   totalDebits: number;
   totalCredits: number;
   isBalanced: boolean;
@@ -93,48 +97,59 @@ class DoubleEntryAccountingLedger {
   private lastHash: string = '0'.repeat(64);
 
   constructor() {
-    this.seedInitialLedger();
+    if (process.env.NODE_ENV !== 'production') {
+      this.seedInitialTestLedger();
+    }
   }
 
-  private seedInitialLedger() {
-    // Seed initial ledger journal entries for Accra Fresh Mart flagship merchant
+  private seedInitialTestLedger() {
     this.recordPaymentCollection({
       reference: 'ETX-2026-8A9F1B2C',
       merchantId: 'ETZ-GH-8F29K7X4',
-      grossAmount: 15000, // GH₵150.00
-      feeAmount: 225, // 1.5% = GH₵2.25
+      grossAmount: 15000,
+      feeAmount: 225,
       currency: 'GHS',
-      description: 'Customer payment via MTN Mobile Money at Accra Fresh Mart Ltd',
+      environment: 'test',
+      description: 'Sandbox MTN Mobile Money payment at Accra Fresh Mart Ltd',
     });
 
     this.recordPaymentCollection({
       reference: 'ETX-2026-3C7D4E5F',
       merchantId: 'ETZ-GH-8F29K7X4',
-      grossAmount: 8500, // GH₵85.00
+      grossAmount: 8500,
       feeAmount: 128,
       currency: 'GHS',
-      description: 'Customer QR checkout payment at Accra Fresh Mart Ltd',
+      environment: 'test',
+      description: 'Sandbox QR checkout payment at Accra Fresh Mart Ltd',
     });
   }
 
-  /**
-   * Post a balanced journal entry to the immutable ledger.
-   * Throws an error if sum(Debits) !== sum(Credits).
-   */
-  public postJournalEntry(params: {
-    reference: string;
-    entryType: JournalEntry['entryType'];
-    description: string;
-    currency: 'GHS' | 'USD';
-    lines: Array<{
-      accountCode: string;
-      type: 'DEBIT' | 'CREDIT';
-      amount: number;
-      merchantId?: string;
-    }>;
-    reversalOfEntryId?: string;
-  }): JournalEntry {
-    const { reference, entryType, description, currency, lines, reversalOfEntryId } = params;
+  public postJournalEntry(
+    params: {
+      reference: string;
+      entryType: JournalEntry['entryType'];
+      description: string;
+      currency: 'GHS' | 'USD';
+      environment?: EnvironmentMode;
+      lines: Array<{
+        accountCode: string;
+        type: 'DEBIT' | 'CREDIT';
+        amount: number;
+        merchantId?: string;
+      }>;
+      reversalOfEntryId?: string;
+    },
+    options?: { skipQueuePersist?: boolean }
+  ): JournalEntry {
+    const {
+      reference,
+      entryType,
+      description,
+      currency,
+      lines,
+      reversalOfEntryId,
+      environment = 'test',
+    } = params;
 
     if (!lines || lines.length < 2) {
       throw new Error('A double-entry journal entry must have at least two lines.');
@@ -149,7 +164,7 @@ class DoubleEntryAccountingLedger {
         throw new Error(`Invalid account code: ${l.accountCode}`);
       }
       const integerAmount = Math.round(l.amount);
-      if (integerAmount <= 0) {
+      if (!Number.isFinite(integerAmount) || integerAmount <= 0) {
         throw new Error(`Journal line amount must be positive integer: ${l.amount}`);
       }
 
@@ -170,7 +185,6 @@ class DoubleEntryAccountingLedger {
       };
     });
 
-    // Enforce Core Accounting Equation Invariant: Sum(Debits) === Sum(Credits)
     if (sumDebits !== sumCredits) {
       throw new Error(
         `Unbalanced Journal Entry rejected! Total Debits (${sumDebits}) !== Total Credits (${sumCredits}) for ref ${reference}`
@@ -181,14 +195,14 @@ class DoubleEntryAccountingLedger {
     const postedAt = new Date().toISOString();
     const previousHash = this.lastHash;
 
-    // Cryptographic hash chaining ensures tamper-evidence
-    const payloadToHash = `${id}:${reference}:${sumDebits}:${postedAt}:${previousHash}`;
+    const payloadToHash = `${id}:${environment}:${reference}:${sumDebits}:${postedAt}:${previousHash}`;
     const hash = crypto.createHash('sha256').update(payloadToHash).digest('hex');
     this.lastHash = hash;
 
     const entry: JournalEntry = {
       id,
       reference,
+      environment,
       entryType,
       description,
       currency,
@@ -200,142 +214,180 @@ class DoubleEntryAccountingLedger {
     };
 
     this.journal.push(entry);
+    if (!options?.skipQueuePersist) {
+      dbRepository.queuePersistLedgerEntry(entry);
+    }
     return entry;
   }
 
-  /**
-   * Helper: Standard Payment Collection
-   * Debit Asset (Clearing) [Gross]
-   * Credit Liability (Merchant Payable) [Net]
-   * Credit Revenue (Gateway Fees) [Fee]
-   */
-  public recordPaymentCollection(params: {
-    reference: string;
-    merchantId: string;
-    grossAmount: number;
-    feeAmount: number;
-    currency: 'GHS' | 'USD';
-    description: string;
-  }): JournalEntry {
+  public recordPaymentCollection(
+    params: {
+      reference: string;
+      merchantId: string;
+      grossAmount: number;
+      feeAmount: number;
+      currency: 'GHS' | 'USD';
+      environment?: EnvironmentMode;
+      description: string;
+    },
+    options?: { skipQueuePersist?: boolean }
+  ): JournalEntry {
     const netMerchant = params.grossAmount - params.feeAmount;
+    const lines: Array<{
+      accountCode: string;
+      type: 'DEBIT' | 'CREDIT';
+      amount: number;
+      merchantId?: string;
+    }> = [
+      {
+        accountCode: '1000',
+        type: 'DEBIT',
+        amount: params.grossAmount,
+        merchantId: params.merchantId,
+      },
+      {
+        accountCode: '2000',
+        type: 'CREDIT',
+        amount: netMerchant,
+        merchantId: params.merchantId,
+      },
+    ];
 
-    return this.postJournalEntry({
-      reference: params.reference,
-      entryType: 'PAYMENT_COLLECTION',
-      description: params.description,
-      currency: params.currency,
-      lines: [
-        {
-          accountCode: '1000', // ASSET_PAYMENT_CLEARING
-          type: 'DEBIT',
-          amount: params.grossAmount,
-          merchantId: params.merchantId,
-        },
-        {
-          accountCode: '2000', // LIABILITY_MERCHANT_WALLET
-          type: 'CREDIT',
-          amount: netMerchant,
-          merchantId: params.merchantId,
-        },
-        {
-          accountCode: '3000', // REVENUE_GATEWAY_FEES
-          type: 'CREDIT',
-          amount: params.feeAmount,
-          merchantId: params.merchantId,
-        },
-      ],
-    });
+    if (params.feeAmount > 0) {
+      lines.push({
+        accountCode: '3000',
+        type: 'CREDIT',
+        amount: params.feeAmount,
+        merchantId: params.merchantId,
+      });
+    }
+
+    return this.postJournalEntry(
+      {
+        reference: params.reference,
+        environment: params.environment || 'test',
+        entryType: 'PAYMENT_COLLECTION',
+        description: params.description,
+        currency: params.currency,
+        lines,
+      },
+      options
+    );
   }
 
-  /**
-   * Helper: Settlement Payout to Merchant MoMo/Bank
-   * Debit Liability (Merchant Payable) [Amount]
-   * Credit Asset (Bank/Clearing Funds) [Amount]
-   */
-  public recordSettlementPayout(params: {
-    settlementReference: string;
-    merchantId: string;
-    amount: number;
-    currency: 'GHS' | 'USD';
-    description: string;
-  }): JournalEntry {
-    return this.postJournalEntry({
-      reference: params.settlementReference,
-      entryType: 'SETTLEMENT_PAYOUT',
-      description: params.description,
-      currency: params.currency,
-      lines: [
-        {
-          accountCode: '2000', // LIABILITY_MERCHANT_WALLET
-          type: 'DEBIT',
-          amount: params.amount,
-          merchantId: params.merchantId,
-        },
-        {
-          accountCode: '1100', // ASSET_SETTLED_BANK_FUNDS
-          type: 'CREDIT',
-          amount: params.amount,
-          merchantId: params.merchantId,
-        },
-      ],
-    });
+  public recordSettlementPayout(
+    params: {
+      settlementReference: string;
+      merchantId: string;
+      amount: number;
+      currency: 'GHS' | 'USD';
+      environment?: EnvironmentMode;
+      description: string;
+    },
+    options?: { skipQueuePersist?: boolean }
+  ): JournalEntry {
+    return this.postJournalEntry(
+      {
+        reference: params.settlementReference,
+        environment: params.environment || 'live',
+        entryType: 'SETTLEMENT_PAYOUT',
+        description: params.description,
+        currency: params.currency,
+        lines: [
+          {
+            accountCode: '2000',
+            type: 'DEBIT',
+            amount: params.amount,
+            merchantId: params.merchantId,
+          },
+          {
+            accountCode: '1100',
+            type: 'CREDIT',
+            amount: params.amount,
+            merchantId: params.merchantId,
+          },
+        ],
+      },
+      options
+    );
   }
 
-  /**
-   * Helper: Transaction Refund Reversal
-   * Rather than deleting historical transactions, posts an exact inverse reversing entry.
-   */
-  public recordRefundReversal(params: {
-    originalEntryId: string;
-    refundReference: string;
-    merchantId: string;
-    grossAmount: number;
-    feeAmount: number;
-    currency: 'GHS' | 'USD';
-    reason: string;
-  }): JournalEntry {
-    const originalEntry = this.journal.find((e) => e.id === params.originalEntryId);
+  public recordRefundReversal(
+    params: {
+      originalEntryId: string;
+      refundReference: string;
+      merchantId: string;
+      grossAmount: number;
+      feeAmount: number;
+      currency: 'GHS' | 'USD';
+      environment?: EnvironmentMode;
+      reason: string;
+    },
+    options?: { skipQueuePersist?: boolean }
+  ): JournalEntry {
+    const originalEntry = this.journal.find(
+      (e) => e.id === params.originalEntryId || e.reference === params.originalEntryId
+    );
+    const environment = params.environment || originalEntry?.environment || 'test';
     const netMerchant = params.grossAmount - params.feeAmount;
 
-    const reversalEntry = this.postJournalEntry({
-      reference: params.refundReference,
-      entryType: 'REFUND_REVERSAL',
-      description: `Reversal of ${params.originalEntryId}: ${params.reason}`,
-      currency: params.currency,
-      reversalOfEntryId: params.originalEntryId,
-      lines: [
-        {
-          accountCode: '2000', // LIABILITY_MERCHANT_WALLET
-          type: 'DEBIT',
-          amount: netMerchant,
-          merchantId: params.merchantId,
-        },
-        {
-          accountCode: '3000', // REVENUE_GATEWAY_FEES (reverse fee)
-          type: 'DEBIT',
-          amount: params.feeAmount,
-          merchantId: params.merchantId,
-        },
-        {
-          accountCode: '1000', // ASSET_PAYMENT_CLEARING
-          type: 'CREDIT',
-          amount: params.grossAmount,
-          merchantId: params.merchantId,
-        },
-      ],
+    const lines: Array<{
+      accountCode: string;
+      type: 'DEBIT' | 'CREDIT';
+      amount: number;
+      merchantId?: string;
+    }> = [
+      {
+        accountCode: '2000',
+        type: 'DEBIT',
+        amount: netMerchant,
+        merchantId: params.merchantId,
+      },
+    ];
+
+    if (params.feeAmount > 0) {
+      lines.push({
+        accountCode: '3000',
+        type: 'DEBIT',
+        amount: params.feeAmount,
+        merchantId: params.merchantId,
+      });
+    }
+
+    lines.push({
+      accountCode: '1000',
+      type: 'CREDIT',
+      amount: params.grossAmount,
+      merchantId: params.merchantId,
     });
+
+    const reversalEntry = this.postJournalEntry(
+      {
+        reference: params.refundReference,
+        environment,
+        entryType: 'REFUND_REVERSAL',
+        description: `Reversal of ${params.originalEntryId}: ${params.reason}`,
+        currency: params.currency,
+        reversalOfEntryId: params.originalEntryId,
+        lines,
+      },
+      options
+    );
 
     if (originalEntry) {
       originalEntry.reversedByEntryId = reversalEntry.id;
+      if (!options?.skipQueuePersist) {
+        dbRepository.queuePersistLedgerEntry(originalEntry);
+      }
     }
 
     return reversalEntry;
   }
 
-  /**
-   * Calculate exact audited balance for a merchant by summing all posted ledger debits & credits.
-   */
-  public getMerchantLedgerBalance(merchantId: string): {
+  public getMerchantLedgerBalance(
+    merchantId: string,
+    environment: EnvironmentMode = 'live'
+  ): {
     availableBalance: number;
     totalCredits: number;
     totalDebits: number;
@@ -344,6 +396,7 @@ class DoubleEntryAccountingLedger {
     let debits = 0;
 
     for (const entry of this.journal) {
+      if ((entry.environment || 'test') !== environment) continue;
       for (const line of entry.lines) {
         if (line.accountCode === '2000' && line.merchantId === merchantId) {
           if (line.type === 'CREDIT') {
@@ -362,10 +415,7 @@ class DoubleEntryAccountingLedger {
     };
   }
 
-  /**
-   * Generate live Trial Balance to verify system-wide financial integrity
-   */
-  public getTrialBalance(currency: 'GHS' | 'USD' = 'GHS'): TrialBalance {
+  public getTrialBalance(currency: 'GHS' | 'USD' = 'GHS', environment?: EnvironmentMode): TrialBalance {
     const accountTotals: Record<string, { debits: number; credits: number }> = {};
 
     for (const code of Object.keys(CHART_OF_ACCOUNTS)) {
@@ -377,6 +427,7 @@ class DoubleEntryAccountingLedger {
 
     for (const entry of this.journal) {
       if (entry.currency !== currency) continue;
+      if (environment && (entry.environment || 'test') !== environment) continue;
       for (const line of entry.lines) {
         if (!accountTotals[line.accountCode]) {
           accountTotals[line.accountCode] = { debits: 0, credits: 0 };
@@ -412,6 +463,7 @@ class DoubleEntryAccountingLedger {
     return {
       asOf: new Date().toISOString(),
       currency,
+      environment: environment || 'all',
       totalDebits: grandTotalDebits,
       totalCredits: grandTotalCredits,
       isBalanced: grandTotalDebits === grandTotalCredits,
@@ -419,8 +471,24 @@ class DoubleEntryAccountingLedger {
     };
   }
 
-  public getJournalEntries(limit = 100): JournalEntry[] {
-    return this.journal.slice(-limit).reverse();
+  public getJournalEntries(limit = 100, environment?: EnvironmentMode): JournalEntry[] {
+    const filtered = environment
+      ? this.journal.filter((e) => (e.environment || 'test') === environment)
+      : this.journal;
+    return filtered.slice(-limit).reverse();
+  }
+
+  public getAllEntries(): JournalEntry[] {
+    return this.journal;
+  }
+
+  public hydrateFromDb(entries: JournalEntry[]): void {
+    if (!entries || entries.length === 0) return;
+    this.journal = entries.map((e) => ({
+      ...e,
+      environment: e.environment || 'test',
+    }));
+    this.lastHash = entries[entries.length - 1].hash || '0'.repeat(64);
   }
 }
 

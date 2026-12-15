@@ -33,6 +33,9 @@ import {
   Lock,
   LogOut,
   Sparkles,
+  KeyRound,
+  FileText,
+  Save,
 } from 'lucide-react';
 import { Business, Transaction, Settlement } from '../types/index.ts';
 import { SkeletonStatCard, SkeletonTable } from './common/SkeletonLoader.tsx';
@@ -41,6 +44,7 @@ interface Props {
   currentBusinessId: string;
   authToken?: string | null;
   onAuthChange?: (business: Business | null, token: string | null) => void;
+  onStatsChange?: (stats: { totalVolumeGhs: string; transactionCount: number } | null) => void;
   onSelectBusiness: (businessId: string) => void;
   onOpenCheckout: (businessId: string) => void;
   onOpenRegisterBusiness?: () => void;
@@ -51,6 +55,7 @@ export const BusinessPortal: React.FC<Props> = ({
   currentBusinessId,
   authToken,
   onAuthChange,
+  onStatsChange,
   onSelectBusiness,
   onOpenCheckout,
   onOpenRegisterBusiness,
@@ -86,6 +91,8 @@ export const BusinessPortal: React.FC<Props> = ({
   const [totpVerifyCode, setTotpVerifyCode] = useState('');
   const [mfaMsg, setMfaMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isEnrollingMfa, setIsEnrollingMfa] = useState(false);
+  const [regenTotpCode, setRegenTotpCode] = useState('');
+  const [regeneratedCodes, setRegeneratedCodes] = useState<string[] | null>(null);
   const [activeSessions, setActiveSessions] = useState<any[]>([]);
 
   // Refund Modal
@@ -129,6 +136,38 @@ export const BusinessPortal: React.FC<Props> = ({
   const [loginError, setLoginError] = useState<string | null>(null);
   const [mfaPendingToken, setMfaPendingToken] = useState<string | null>(null);
   const [mfaLoginCode, setMfaLoginCode] = useState<string>('');
+
+  // Merchant Self-Service Password Reset
+  const [showForgotPassword, setShowForgotPassword] = useState(false);
+  const [resetStep, setResetStep] = useState<'request' | 'confirm'>('request');
+  const [resetIdentifier, setResetIdentifier] = useState('');
+  const [resetChallengeId, setResetChallengeId] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetMaskedDest, setResetMaskedDest] = useState('');
+  const [resetMfaEnabled, setResetMfaEnabled] = useState(false);
+  const [resetMsg, setResetMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [resetLoading, setResetLoading] = useState(false);
+
+  // KYC Submission State
+  const [kycRecord, setKycRecord] = useState<any>(null);
+  const [kycDocType, setKycDocType] = useState<'GHANA_CARD' | 'PASSPORT' | 'DRIVERS_LICENSE' | 'BUSINESS_CERTIFICATE'>('GHANA_CARD');
+  const [kycDocNumber, setKycDocNumber] = useState('');
+  const [kycTinNumber, setKycTinNumber] = useState('');
+  const [kycSubmitting, setKycSubmitting] = useState(false);
+  const [kycMsg, setKycMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Notification Preferences State
+  const [notifPrefs, setNotifPrefs] = useState<{
+    whatsappOptIn: boolean;
+    smsOptIn: boolean;
+    emailOptIn: boolean;
+    receiptsChannel: 'WHATSAPP' | 'SMS' | 'EMAIL';
+    securityAlertsChannel: 'WHATSAPP' | 'SMS';
+    dailySummaryOptIn: boolean;
+  } | null>(null);
+  const [notifSaving, setNotifSaving] = useState(false);
+  const [notifMsg, setNotifMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Purge legacy localStorage session if present & sync external authToken prop (e.g. after modal registration)
   useEffect(() => {
@@ -272,9 +311,17 @@ export const BusinessPortal: React.FC<Props> = ({
       const txData = txRes.ok ? await txRes.json() : [];
       const setData = setRes.ok ? await setRes.json() : [];
 
+      const txArray = Array.isArray(txData) ? txData : [];
       setBusiness(bData);
-      setTransactions(Array.isArray(txData) ? txData : []);
+      setTransactions(txArray);
       setSettlements(Array.isArray(setData) ? setData : []);
+      onStatsChange?.({
+        totalVolumeGhs: ((bData.totalVolume || 0) / 100).toLocaleString('en-US', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }),
+        transactionCount: txArray.length,
+      });
 
       // Generate dynamic QR code canvas & URL
       const fullCheckoutUrl = `${window.location.origin}/pay/${bData.businessId}`;
@@ -288,10 +335,143 @@ export const BusinessPortal: React.FC<Props> = ({
       });
       setQrDataUrl(url);
       loadSecurityData(bData.businessId, activeTok);
+      loadKycAndNotificationPrefs(bData.businessId, activeTok);
     } catch (e) {
       console.error('Failed to load merchant data', e);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const loadKycAndNotificationPrefs = async (bId: string, activeTok: string) => {
+    try {
+      const headers = { Authorization: `Bearer ${activeTok}` };
+      const [kycRes, prefsRes] = await Promise.all([
+        fetch(`/api/business/${encodeURIComponent(bId)}/kyc`, { headers }),
+        fetch(`/api/notifications/preferences/${encodeURIComponent(bId)}`, { headers }),
+      ]);
+      if (kycRes.ok) {
+        const kData = await kycRes.json();
+        setKycRecord(kData.kycRecord || null);
+      }
+      if (prefsRes.ok) {
+        setNotifPrefs(await prefsRes.json());
+      }
+    } catch (err) {
+      console.error('Failed to load KYC/notification preferences', err);
+    }
+  };
+
+  const handleBusinessResetRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetIdentifier.trim()) return;
+    setResetLoading(true);
+    setResetMsg(null);
+    try {
+      const res = await fetch('/api/auth/password-reset/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountType: 'merchant', identifier: resetIdentifier.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Unable to initiate password reset.');
+      setResetChallengeId(data.challengeId || '');
+      setResetMaskedDest(data.maskedDestination || 'registered MoMo number');
+      setResetMfaEnabled(Boolean(data.mfaEnabled));
+      setResetStep('confirm');
+      setResetMsg({ type: 'success', text: data.message || 'Recovery instructions dispatched.' });
+    } catch (err: any) {
+      setResetMsg({ type: 'error', text: err.message || 'Password reset failed.' });
+    } finally {
+      setResetLoading(false);
+    }
+  };
+
+  const handleBusinessResetConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetIdentifier.trim() || !resetCode.trim() || !resetNewPassword) return;
+    setResetLoading(true);
+    setResetMsg(null);
+    try {
+      const res = await fetch('/api/auth/password-reset/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountType: 'merchant',
+          identifier: resetIdentifier.trim(),
+          challengeId: resetChallengeId || undefined,
+          verificationCode: resetCode.trim(),
+          newPassword: resetNewPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Password reset failed.');
+      setResetMsg({ type: 'success', text: 'Portal password updated! Please sign in with your new password.' });
+      setResetCode('');
+      setResetNewPassword('');
+      setTimeout(() => {
+        setShowForgotPassword(false);
+        setResetStep('request');
+      }, 1500);
+    } catch (err: any) {
+      setResetMsg({ type: 'error', text: err.message || 'Password reset failed.' });
+    } finally {
+      setResetLoading(false);
+    }
+  };
+
+  const handleSubmitKyc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!business || !token || !kycDocNumber.trim()) return;
+    setKycSubmitting(true);
+    setKycMsg(null);
+    try {
+      const res = await fetch(`/api/business/${encodeURIComponent(business.businessId)}/kyc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          documentType: kycDocType,
+          documentNumber: kycDocNumber.trim(),
+          tinNumber: kycTinNumber.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'KYC submission failed');
+      setKycRecord(data.kycRecord);
+      setKycDocNumber('');
+      setKycMsg({ type: 'success', text: 'KYC identity document encrypted and submitted for compliance review.' });
+    } catch (err: any) {
+      setKycMsg({ type: 'error', text: err.message || 'Failed to submit KYC document.' });
+    } finally {
+      setKycSubmitting(false);
+    }
+  };
+
+  const handleSaveNotifPrefs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!business || !token || !notifPrefs) return;
+    setNotifSaving(true);
+    setNotifMsg(null);
+    try {
+      const res = await fetch(`/api/notifications/preferences/${encodeURIComponent(business.businessId)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(notifPrefs),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update preferences');
+      setNotifPrefs(data.preferences || notifPrefs);
+      setNotifMsg({ type: 'success', text: 'Notification routing preferences saved.' });
+    } catch (err: any) {
+      setNotifMsg({ type: 'error', text: err.message || 'Unable to save preferences.' });
+    } finally {
+      setNotifSaving(false);
     }
   };
 
@@ -503,6 +683,29 @@ export const BusinessPortal: React.FC<Props> = ({
     }
   };
 
+  const handleRegenerateBackupCodes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!business || !token || !regenTotpCode) return;
+    setMfaMsg(null);
+    try {
+      const res = await fetch('/api/auth/mfa/backup-codes/regenerate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ code: regenTotpCode }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to regenerate backup codes');
+      setRegeneratedCodes(data.backupCodes || []);
+      setRegenTotpCode('');
+      setMfaMsg({ type: 'success', text: 'New single-use 128-bit recovery codes generated. Prior codes are invalidated.' });
+    } catch (err: any) {
+      setMfaMsg({ type: 'error', text: err.message });
+    }
+  };
+
   const handleRevokeSession = async (sessionId: string) => {
     if (!token) return;
     try {
@@ -635,6 +838,104 @@ export const BusinessPortal: React.FC<Props> = ({
                 Back to Password Sign In
               </button>
             </form>
+          ) : showForgotPassword ? (
+            <div className="p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <KeyRound className="w-4 h-4 text-blue-600" />
+                  <span>Reset Business Password</span>
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowForgotPassword(false);
+                    setResetStep('request');
+                    setResetMsg(null);
+                  }}
+                  className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+                >
+                  Back to Sign In
+                </button>
+              </div>
+
+              {resetMsg && (
+                <div
+                  className={`p-3 rounded-2xl text-xs border ${
+                    resetMsg.type === 'success'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/40 border-red-200 text-red-700 dark:text-red-400'
+                  }`}
+                >
+                  {resetMsg.text}
+                </div>
+              )}
+
+              {resetStep === 'request' ? (
+                <form onSubmit={handleBusinessResetRequest} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Registered Email or Business ID *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={resetIdentifier}
+                      onChange={(e) => setResetIdentifier(e.target.value)}
+                      placeholder="merchant@company.gh or ETZ-GH-..."
+                      className="w-full px-4 py-2.5 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl focus:ring-2 focus:ring-blue-600 outline-none font-mono"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={resetLoading}
+                    className="w-full py-2.5 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    {resetLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <span>Send Recovery Code</span>}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleBusinessResetConfirm} className="space-y-4">
+                  <div className="p-3 bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/40 rounded-2xl text-[11px] text-blue-800 dark:text-blue-300">
+                    Enter the 6-digit SMS code sent to <strong>{resetMaskedDest}</strong>
+                    {resetMfaEnabled ? ' or your 6-digit Authenticator / backup code.' : '.'}
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Verification Code *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={resetCode}
+                      onChange={(e) => setResetCode(e.target.value)}
+                      placeholder="000000"
+                      className="w-full px-4 py-2 text-xs font-mono text-center tracking-widest bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      New Strong Password *
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={resetNewPassword}
+                      onChange={(e) => setResetNewPassword(e.target.value)}
+                      placeholder="Min 8 chars, upper, lower, digit"
+                      className="w-full px-4 py-2 text-xs bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={resetLoading}
+                    className="w-full py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-full flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    {resetLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <span>Confirm Password Reset</span>}
+                  </button>
+                </form>
+              )}
+            </div>
           ) : (
             <form onSubmit={handleBusinessLogin} className="p-6 space-y-4">
               {loginError && (
@@ -658,9 +959,23 @@ export const BusinessPortal: React.FC<Props> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Portal Password *
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Portal Password *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetIdentifier(loginIdentifier);
+                      setShowForgotPassword(true);
+                      setResetStep('request');
+                      setResetMsg(null);
+                    }}
+                    className="text-[11px] font-semibold text-blue-600 dark:text-cyan-400 hover:underline"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
                 <input
                   type="password"
                   required
@@ -750,14 +1065,16 @@ export const BusinessPortal: React.FC<Props> = ({
 
         {/* Action Controls & Notification Bell */}
         <div className="flex items-center gap-2.5 sm:gap-3 flex-wrap">
-          {/* Notification Bell */}
-          <div
+          {/* Notification Bell — opens Profile & Notification Preferences */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('profile')}
             className="p-2.5 rounded-full bg-slate-50 dark:bg-slate-800 border border-slate-200/60 dark:border-slate-700/60 text-slate-700 dark:text-slate-300 relative cursor-pointer hover:bg-slate-100 transition-colors"
-            title="Merchant Notifications Active"
+            title="Configure Notification Preferences & KYC"
           >
             <Bell className="w-4 h-4" />
             <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-emerald-500 border border-white dark:border-slate-800" />
-          </div>
+          </button>
 
           <button
             type="button"
@@ -827,25 +1144,34 @@ export const BusinessPortal: React.FC<Props> = ({
 
       {activeTab === 'overview' && (!loading || business) && (
         <div className="space-y-6">
-          {/* Hero Total Balance Card with Rising Sparkline */}
+          {/* Hero Total Live Real-Money Balance Card */}
           <div className="p-7 sm:p-8 bg-white dark:bg-slate-900 rounded-3xl border border-slate-100 dark:border-slate-800/80 shadow-[0_4px_24px_-4px_rgba(0,0,0,0.04)] relative overflow-hidden">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-6">
               <div className="space-y-3">
-                <span className="text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400">
-                  Total balance
-                </span>
-                <div className="text-3xl sm:text-5xl font-black font-sans text-slate-900 dark:text-white tracking-tight tabular-nums">
-                  GH₵{(((business?.totalVolume || 0) / 100) || 24806.2).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </div>
-                <div className="flex items-center gap-3 pt-1">
-                  <span className="inline-flex items-center gap-1 px-3 py-1 bg-emerald-600 text-white font-bold text-xs rounded-full shadow-xs">
-                    +12.4%
+                <div className="flex items-center gap-2">
+                  <span className="text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400">
+                    Live Real-Money Volume (Paystack Verified)
                   </span>
-                  <span className="text-xs text-slate-400">vs. last month</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                    business?.isLiveEnabled
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                  }`}>
+                    {business?.isLiveEnabled ? 'Live Active' : 'Sandbox Only'}
+                  </span>
+                </div>
+                <div className="text-3xl sm:text-5xl font-black font-sans text-slate-900 dark:text-white tracking-tight tabular-nums">
+                  GH₵{(((business?.liveTotalVolume ?? business?.totalVolume ?? 0) / 100)).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+                <div className="flex items-center gap-3 pt-1 flex-wrap">
+                  <span className="inline-flex items-center gap-1 px-3 py-1 bg-amber-100 dark:bg-amber-950/40 text-amber-900 dark:text-amber-300 font-bold text-xs rounded-full">
+                    Test Sandbox Volume: GH₵{(((business?.testTotalVolume ?? 0) / 100)).toFixed(2)}
+                  </span>
+                  <span className="text-xs text-slate-400">Strictly isolated from live payouts</span>
                 </div>
               </div>
 
-              {/* Minimal Vector Sparkline Graph (Matching Image) */}
+              {/* Minimal Vector Sparkline Graph */}
               <div className="flex flex-col items-end">
                 <svg
                   className="w-40 sm:w-56 h-14 text-emerald-500 stroke-current fill-none"
@@ -859,59 +1185,60 @@ export const BusinessPortal: React.FC<Props> = ({
                     strokeLinejoin="round"
                   />
                 </svg>
-                <div className="text-[11px] text-slate-400 mt-1">Real-time payment volume trajectory</div>
+                <div className="text-[11px] text-slate-400 mt-1">Real-time clearing trajectory</div>
               </div>
             </div>
           </div>
 
-          {/* Triplet Metric Cards (Matching Spent, Saved, Invested) */}
+          {/* Triplet Metric Cards (Isolated Live vs Test Balances) */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            {/* Card 1: Spent / Today's Inflow */}
+            {/* Card 1: Live Pending / Clearing */}
             <div className="p-5 sm:p-6 bg-white dark:bg-slate-900 rounded-3xl border border-slate-100 dark:border-slate-800/80 shadow-[0_2px_12px_rgba(0,0,0,0.02)]">
               <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight">
-                GH₵3,120
+                GH₵{((business?.livePendingBalance ?? business?.pendingBalance ?? 0) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-medium">
-                Spent / Today&apos;s Sales
+                Pending Clearing (Live)
               </div>
             </div>
 
-            {/* Card 2: Saved / Available Balance */}
+            {/* Card 2: Live Available Balance for Payout */}
             <div className="p-5 sm:p-6 bg-white dark:bg-slate-900 rounded-3xl border border-slate-100 dark:border-slate-800/80 shadow-[0_2px_12px_rgba(0,0,0,0.02)] flex flex-col justify-between">
               <div>
-                <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight">
-                  GH₵{((business?.availableBalance || 0) / 100).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) || '8,400'}
+                <div className="text-2xl sm:text-3xl font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums tracking-tight">
+                  GH₵{((business?.liveAvailableBalance ?? business?.availableBalance ?? 0) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-medium">
-                  Saved / Available Payout
+                  Live Available for Payout
                 </div>
               </div>
               <div className="mt-3 pt-2 border-t border-slate-100 dark:border-slate-800/60">
                 <button
                   onClick={() => setShowSettlementModal(true)}
-                  className="text-xs font-semibold text-blue-600 dark:text-cyan-400 hover:underline inline-flex items-center gap-1"
+                  disabled={!business?.isLiveEnabled || business?.verificationStatus !== 'verified'}
+                  className="text-xs font-semibold text-blue-600 dark:text-cyan-400 hover:underline inline-flex items-center gap-1 disabled:opacity-40 disabled:no-underline"
                 >
-                  <span>Instant Payout</span>
+                  <span>Instant Live Payout</span>
                   <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
 
-            {/* Card 3: Invested / Total Settled */}
-            <div className="p-5 sm:p-6 bg-white dark:bg-slate-900 rounded-3xl border border-slate-100 dark:border-slate-800/80 shadow-[0_2px_12px_rgba(0,0,0,0.02)]">
-              <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight">
-                GH₵12.1k
+            {/* Card 3: Test Sandbox Balance (Non-Withdrawable) */}
+            <div className="p-5 sm:p-6 bg-amber-50/40 dark:bg-amber-950/20 rounded-3xl border border-amber-200/60 dark:border-amber-900/40 shadow-[0_2px_12px_rgba(0,0,0,0.02)]">
+              <div className="text-2xl sm:text-3xl font-extrabold text-amber-900 dark:text-amber-300 tabular-nums tracking-tight">
+                GH₵{((business?.testAvailableBalance ?? 0) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-medium">
-                Invested / Settled to MoMo
+              <div className="text-xs text-amber-700 dark:text-amber-400 mt-1 font-medium">
+                Test Sandbox Balance (Simulated Only)
               </div>
             </div>
           </div>
 
-          {/* Recent Transactions Card (Matching Vantage UI Image) */}
+          {/* Recent Transactions Card */}
           <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-100 dark:border-slate-800/80 p-6 sm:p-7 shadow-[0_4px_24px_-4px_rgba(0,0,0,0.03)] space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800/60">
-              <h2 className="text-lg font-bold text-slate-900 dark:text-white">Recent</h2>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">Recent Transactions</h2>
               <button
                 onClick={() => setActiveTab('transactions')}
                 className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
@@ -920,9 +1247,8 @@ export const BusinessPortal: React.FC<Props> = ({
               </button>
             </div>
 
-            {/* Transaction List with Soft Squircle Icons */}
             <div className="divide-y divide-slate-100 dark:divide-slate-800/60">
-              {transactions.slice(0, 4).map((tx, idx) => {
+              {transactions.slice(0, 5).map((tx, idx) => {
                 const isOutflow = tx.status === 'REFUNDED' || tx.status === 'FAILED';
                 const formattedAmt = (tx.amount / 100).toFixed(2);
                 const icons = [
@@ -940,13 +1266,19 @@ export const BusinessPortal: React.FC<Props> = ({
                     className="py-4 flex items-center justify-between gap-4 hover:bg-slate-50/60 dark:hover:bg-slate-800/30 rounded-2xl px-2 transition-colors cursor-pointer"
                   >
                     <div className="flex items-center gap-3.5 min-w-0">
-                      {/* Squircle container matching image */}
                       <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
                         {IconComponent}
                       </div>
                       <div className="min-w-0">
-                        <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                          {tx.customerName || (idx === 0 ? 'Whole Foods Market' : idx === 1 ? 'Salary Settlement' : 'Transfer via MoMo')}
+                        <div className="text-sm font-bold text-slate-900 dark:text-white truncate flex items-center gap-2">
+                          <span>{tx.customerName || tx.reference}</span>
+                          <span className={`px-2 py-0.5 rounded-full text-[9px] font-mono uppercase ${
+                            tx.environment === 'live'
+                              ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                          }`}>
+                            {tx.environment}
+                          </span>
                         </div>
                         <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 mt-0.5">
                           <span>{tx.channel.replace('_', ' ').toUpperCase()}</span>
@@ -957,13 +1289,7 @@ export const BusinessPortal: React.FC<Props> = ({
                     </div>
 
                     <div className="text-right shrink-0">
-                      <div
-                        className={`text-sm sm:text-base font-bold tabular-nums ${
-                          isOutflow
-                            ? 'text-slate-900 dark:text-white'
-                            : 'text-slate-900 dark:text-white'
-                        }`}
-                      >
+                      <div className="text-sm sm:text-base font-bold tabular-nums text-slate-900 dark:text-white">
                         {isOutflow ? `-${tx.currency === 'USD' ? '$' : 'GH₵'}${formattedAmt}` : `+${tx.currency === 'USD' ? '$' : 'GH₵'}${formattedAmt}`}
                       </div>
                       <div className="text-[10px] text-slate-400 font-mono mt-0.5">
@@ -974,54 +1300,10 @@ export const BusinessPortal: React.FC<Props> = ({
                 );
               })}
 
-              {/* Seed Realistic Rows if transactions array is empty */}
               {transactions.length === 0 && (
-                <>
-                  <div className="py-4 flex items-center justify-between gap-4">
-                    <div className="flex items-center gap-3.5">
-                      <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                        <ShoppingCart className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <div className="text-sm font-bold text-slate-900 dark:text-white">Whole Foods</div>
-                        <div className="text-xs text-slate-500">Groceries · Today</div>
-                      </div>
-                    </div>
-                    <div className="text-right font-bold text-slate-900 dark:text-white tabular-nums text-sm sm:text-base">
-                      -GH₵86.40
-                    </div>
-                  </div>
-
-                  <div className="py-4 flex items-center justify-between gap-4">
-                    <div className="flex items-center gap-3.5">
-                      <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                        <Zap className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <div className="text-sm font-bold text-slate-900 dark:text-white">Salary</div>
-                        <div className="text-xs text-slate-500">Acme Inc · Yesterday</div>
-                      </div>
-                    </div>
-                    <div className="text-right font-bold text-slate-900 dark:text-white tabular-nums text-sm sm:text-base">
-                      +GH₵4,200
-                    </div>
-                  </div>
-
-                  <div className="py-4 flex items-center justify-between gap-4">
-                    <div className="flex items-center gap-3.5">
-                      <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                        <Navigation className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <div className="text-sm font-bold text-slate-900 dark:text-white">Transfer to Mia</div>
-                        <div className="text-xs text-slate-500">Personal · Mon</div>
-                      </div>
-                    </div>
-                    <div className="text-right font-bold text-slate-900 dark:text-white tabular-nums text-sm sm:text-base">
-                      -GH₵250.00
-                    </div>
-                  </div>
-                </>
+                <div className="py-8 text-center text-xs text-slate-400">
+                  No transactions recorded yet for this merchant. Share your payment link or test via Sandbox Checkout.
+                </div>
               )}
             </div>
           </div>
@@ -1250,18 +1532,24 @@ export const BusinessPortal: React.FC<Props> = ({
       {/* TAB 4: SETTLEMENTS */}
       {activeTab === 'settlements' && (
         <div className="space-y-6">
-          <div className="flex items-center justify-between p-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl">
             <div>
-              <span className="text-xs text-slate-500">Available for Payout</span>
+              <span className="text-xs text-slate-500">Live Real-Money Balance Available for Payout</span>
               <div className="text-3xl font-bold font-mono text-slate-900 dark:text-white tabular-nums mt-1">
-                GH₵{((business?.availableBalance || 0) / 100).toFixed(2)}
+                GH₵{((business?.liveAvailableBalance ?? business?.availableBalance ?? 0) / 100).toFixed(2)}
               </div>
+              <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-1">
+                Test sandbox funds (GH₵{((business?.testAvailableBalance ?? 0) / 100).toFixed(2)}) cannot be withdrawn.
+                {(!business?.isLiveEnabled || !business?.payoutEnabled || business?.verificationStatus !== 'verified') &&
+                  ' Requires KYC approval and Live Payout activation by compliance.'}
+              </p>
             </div>
             <button
               onClick={() => setShowSettlementModal(true)}
-              className="px-5 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-colors shadow-sm"
+              disabled={!business?.isLiveEnabled || !business?.payoutEnabled || business?.verificationStatus !== 'verified'}
+              className="px-5 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-colors shadow-sm disabled:opacity-50"
             >
-              Request Settlement Payout
+              Request Live Payout
             </button>
           </div>
 
@@ -1428,6 +1716,41 @@ export const BusinessPortal: React.FC<Props> = ({
                 )}
               </div>
             )}
+
+            {mfaStatus?.mfaEnabled && (
+              <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                <form onSubmit={handleRegenerateBackupCodes} className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                    Rotate 128-bit Backup Recovery Codes:
+                  </span>
+                  <input
+                    type="text"
+                    maxLength={6}
+                    required
+                    value={regenTotpCode}
+                    onChange={(e) => setRegenTotpCode(e.target.value)}
+                    placeholder="Current TOTP"
+                    className="px-3 py-1.5 text-xs font-mono text-center bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-full w-32"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-1.5 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-full"
+                  >
+                    Regenerate Codes
+                  </button>
+                </form>
+
+                {regeneratedCodes && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs pt-2">
+                    {regeneratedCodes.map((code, idx) => (
+                      <div key={idx} className="p-2 bg-[#F8FAF9] dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-center">
+                        {code}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Active Sessions & Devices */}
@@ -1482,34 +1805,252 @@ export const BusinessPortal: React.FC<Props> = ({
         </div>
       )}
 
-      {/* TAB 5: PROFILE & KYC */}
+      {/* TAB 5: PROFILE, KYC & NOTIFICATION PREFERENCES */}
       {activeTab === 'profile' && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-6">
-          <h2 className="text-base font-bold text-slate-900 dark:text-white">Merchant Registration Profile</h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
-            <div>
-              <span className="text-slate-400">Company Name</span>
-              <div className="font-semibold text-slate-900 dark:text-white mt-0.5">{business?.companyName}</div>
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-6">
+            <h2 className="text-base font-bold text-slate-900 dark:text-white">Merchant Registration Profile</h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
+              <div>
+                <span className="text-slate-400">Company Name</span>
+                <div className="font-semibold text-slate-900 dark:text-white mt-0.5">{business?.companyName}</div>
+              </div>
+              <div>
+                <span className="text-slate-400">Business ID</span>
+                <div className="font-mono font-semibold text-blue-600 dark:text-cyan-400 mt-0.5">{business?.businessId}</div>
+              </div>
+              <div>
+                <span className="text-slate-400">Legal Owner</span>
+                <div className="font-semibold text-slate-900 dark:text-white mt-0.5">{business?.ownerName}</div>
+              </div>
+              <div>
+                <span className="text-slate-400">Official Email</span>
+                <div className="font-semibold text-slate-900 dark:text-white mt-0.5">{business?.email}</div>
+              </div>
+              <div>
+                <span className="text-slate-400">MoMo Receiver Number</span>
+                <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">{business?.momoNumber} ({business?.network})</div>
+              </div>
+              <div>
+                <span className="text-slate-400">Location</span>
+                <div className="font-semibold text-slate-900 dark:text-white mt-0.5">{business?.address}, {business?.city}, {business?.region}</div>
+              </div>
             </div>
-            <div>
-              <span className="text-slate-400">Business ID</span>
-              <div className="font-mono font-semibold text-blue-600 dark:text-cyan-400 mt-0.5">{business?.businessId}</div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            {/* KYC Document Submission Card */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <FileText className="w-4 h-4 text-blue-600" />
+                    <span>KYC Identity Verification</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Submit government-issued ID or Registrar General certificate to unlock higher daily payout limits.
+                  </p>
+                </div>
+                {kycRecord && (
+                  <span
+                    className={`text-[10px] font-mono uppercase px-2.5 py-0.5 rounded-full font-bold ${
+                      kycRecord.status === 'APPROVED'
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                        : kycRecord.status === 'REJECTED'
+                        ? 'bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300'
+                        : 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                    }`}
+                  >
+                    {kycRecord.status}
+                  </span>
+                )}
+              </div>
+
+              {kycRecord && (
+                <div className="p-3.5 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-100 dark:border-slate-700 text-xs space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Submitted Document:</span>
+                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                      {kycRecord.documentType} ({kycRecord.documentMasked})
+                    </span>
+                  </div>
+                  {kycRecord.tinNumber && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-500">GRA TIN:</span>
+                      <span className="font-mono text-slate-700 dark:text-slate-300">{kycRecord.tinNumber}</span>
+                    </div>
+                  )}
+                  {kycRecord.rejectionReason && (
+                    <div className="text-red-600 dark:text-red-400 pt-1">
+                      Review Note: {kycRecord.rejectionReason}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {kycMsg && (
+                <div
+                  className={`p-3 rounded-xl text-xs border ${
+                    kycMsg.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                      : 'bg-red-50 border-red-200 text-red-700 dark:bg-red-950/40 dark:text-red-400'
+                  }`}
+                >
+                  {kycMsg.text}
+                </div>
+              )}
+
+              <form onSubmit={handleSubmitKyc} className="space-y-3 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Document Type *</label>
+                  <select
+                    value={kycDocType}
+                    onChange={(e) => setKycDocType(e.target.value as any)}
+                    className="w-full px-3.5 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="GHANA_CARD">Ghana Card (NIA)</option>
+                    <option value="PASSPORT">Valid Passport</option>
+                    <option value="DRIVERS_LICENSE">Driver&apos;s License (DVLA)</option>
+                    <option value="BUSINESS_CERTIFICATE">Registrar General Business Certificate</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Document ID Number * (Encrypted AES-256-GCM at rest)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={5}
+                    value={kycDocNumber}
+                    onChange={(e) => setKycDocNumber(e.target.value)}
+                    placeholder="e.g. GHA-728391045-2"
+                    className="w-full px-3.5 py-2 font-mono bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    GRA Tax Identification Number (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={kycTinNumber}
+                    onChange={(e) => setKycTinNumber(e.target.value)}
+                    placeholder="e.g. C004920192X"
+                    className="w-full px-3.5 py-2 font-mono bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={kycSubmitting}
+                  className="px-5 py-2.5 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-full transition-colors shadow-xs disabled:opacity-50"
+                >
+                  {kycSubmitting ? 'Encrypting & Submitting...' : 'Submit KYC Document'}
+                </button>
+              </form>
             </div>
-            <div>
-              <span className="text-slate-400">Legal Owner</span>
-              <div className="font-semibold text-slate-900 dark:text-white mt-0.5">{business?.ownerName}</div>
-            </div>
-            <div>
-              <span className="text-slate-400">Official Email</span>
-              <div className="font-semibold text-slate-900 dark:text-white mt-0.5">{business?.email}</div>
-            </div>
-            <div>
-              <span className="text-slate-400">MoMo Receiver Number</span>
-              <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">{business?.momoNumber} ({business?.network})</div>
-            </div>
-            <div>
-              <span className="text-slate-400">Location</span>
-              <div className="font-semibold text-slate-900 dark:text-white mt-0.5">{business?.address}, {business?.city}, {business?.region}</div>
+
+            {/* Notification Routing Preferences Card */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-emerald-600" />
+                  <span>Notification Channel Preferences</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Choose whether customer receipts, fraud alerts, and daily summaries route over WhatsApp, SMS, or Email.
+                </p>
+              </div>
+
+              {notifMsg && (
+                <div
+                  className={`p-3 rounded-xl text-xs border ${
+                    notifMsg.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                      : 'bg-red-50 border-red-200 text-red-700 dark:bg-red-950/40 dark:text-red-400'
+                  }`}
+                >
+                  {notifMsg.text}
+                </div>
+              )}
+
+              {notifPrefs ? (
+                <form onSubmit={handleSaveNotifPrefs} className="space-y-4 text-xs">
+                  <div className="space-y-2.5">
+                    <label className="flex items-center justify-between p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl cursor-pointer">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">WhatsApp Business Notifications</span>
+                      <input
+                        type="checkbox"
+                        checked={notifPrefs.whatsappOptIn}
+                        onChange={(e) => setNotifPrefs({ ...notifPrefs, whatsappOptIn: e.target.checked })}
+                        className="w-4 h-4 text-emerald-600 rounded"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl cursor-pointer">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">Ghana Telco SMS Alerts</span>
+                      <input
+                        type="checkbox"
+                        checked={notifPrefs.smsOptIn}
+                        onChange={(e) => setNotifPrefs({ ...notifPrefs, smsOptIn: e.target.checked })}
+                        className="w-4 h-4 text-emerald-600 rounded"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl cursor-pointer">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">Daily Settlement Email Summary</span>
+                      <input
+                        type="checkbox"
+                        checked={notifPrefs.dailySummaryOptIn}
+                        onChange={(e) => setNotifPrefs({ ...notifPrefs, dailySummaryOptIn: e.target.checked })}
+                        className="w-4 h-4 text-emerald-600 rounded"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Payment Receipts Channel
+                      </label>
+                      <select
+                        value={notifPrefs.receiptsChannel}
+                        onChange={(e) => setNotifPrefs({ ...notifPrefs, receiptsChannel: e.target.value as any })}
+                        className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      >
+                        <option value="WHATSAPP">WhatsApp</option>
+                        <option value="SMS">SMS</option>
+                        <option value="EMAIL">Email</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Security &amp; Fraud Alerts
+                      </label>
+                      <select
+                        value={notifPrefs.securityAlertsChannel}
+                        onChange={(e) => setNotifPrefs({ ...notifPrefs, securityAlertsChannel: e.target.value as any })}
+                        className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      >
+                        <option value="SMS">SMS</option>
+                        <option value="WHATSAPP">WhatsApp</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={notifSaving}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-full transition-colors shadow-xs disabled:opacity-50"
+                  >
+                    {notifSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>Save Notification Preferences</span>
+                  </button>
+                </form>
+              ) : (
+                <div className="text-xs text-slate-400 py-4">Loading notification preferences...</div>
+              )}
             </div>
           </div>
         </div>
@@ -1600,13 +2141,13 @@ export const BusinessPortal: React.FC<Props> = ({
             )}
             <div>
               <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                Amount to Withdraw (Max: GH₵{((business?.availableBalance || 0) / 100).toFixed(2)})
+                Amount to Withdraw (Max Live: GH₵{((business?.liveAvailableBalance ?? business?.availableBalance ?? 0) / 100).toFixed(2)})
               </label>
               <input
                 type="number"
                 step="0.01"
                 required
-                max={(business?.availableBalance || 0) / 100}
+                max={(business?.liveAvailableBalance ?? business?.availableBalance ?? 0) / 100}
                 value={settlementAmount}
                 onChange={(e) => setSettlementAmount(e.target.value)}
                 placeholder="0.00"

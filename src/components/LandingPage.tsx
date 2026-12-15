@@ -128,18 +128,18 @@ export const LandingPage: React.FC<Props> = ({
                     </div>
                   </div>
 
-                  {/* App Header (Vantage UI) */}
+                  {/* App Header (EasyTranz Preview) */}
                   <div className="flex items-center justify-between pt-1">
                     <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-full bg-emerald-600 text-white font-extrabold text-base flex items-center justify-center shadow-xs">
-                        V
+                      <div className="w-10 h-10 rounded-full bg-emerald-600 text-white font-extrabold text-sm flex items-center justify-center shadow-xs">
+                        ET
                       </div>
                       <div>
                         <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 leading-tight">
                           Good morning
                         </div>
                         <div className="text-lg font-black text-slate-900 dark:text-white tracking-tight">
-                          Vantage
+                          EasyTranz
                         </div>
                       </div>
                     </div>
