@@ -1,14 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { Navbar } from './components/Navbar.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
-import { CustomerCheckout } from './components/CustomerCheckout.tsx';
-import { BusinessPortal } from './components/BusinessPortal.tsx';
-import { DeveloperPortal } from './components/DeveloperPortal.tsx';
-import { AdminDashboard } from './components/AdminDashboard.tsx';
-import { BusinessRegistrationModal } from './components/BusinessRegistrationModal.tsx';
+const CustomerCheckout = React.lazy(() => import('./components/CustomerCheckout.tsx').then(module => ({ default: module.CustomerCheckout })));
+const BusinessPortal = React.lazy(() => import('./components/BusinessPortal.tsx').then(module => ({ default: module.BusinessPortal })));
+const DeveloperPortal = React.lazy(() => import('./components/DeveloperPortal.tsx').then(module => ({ default: module.DeveloperPortal })));
+const AdminDashboard = React.lazy(() => import('./components/AdminDashboard.tsx').then(module => ({ default: module.AdminDashboard })));
+const BusinessRegistrationModal = React.lazy(() => import('./components/BusinessRegistrationModal.tsx').then(module => ({ default: module.BusinessRegistrationModal })));
 import { PageNavigationBar } from './components/PageNavigationBar.tsx';
-import { GoogleWorkspacePanel } from './components/GoogleWorkspacePanel.tsx';
-import { testFirestoreConnection } from './lib/firebase.ts';
+const GoogleWorkspacePanel = React.lazy(() => import('./components/GoogleWorkspacePanel.tsx').then(module => ({ default: module.GoogleWorkspacePanel })));
 import { Business, EnvironmentMode } from './types/index.ts';
 
 export default function App() {
@@ -59,6 +58,10 @@ export default function App() {
     }
   }, []);
 
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [currentView]);
+
   // Sync dark class on document element
   useEffect(() => {
     if (isDark) {
@@ -70,7 +73,7 @@ export default function App() {
 
   // Verify Firestore connectivity on startup
   useEffect(() => {
-    testFirestoreConnection();
+    void import('./lib/firebase.ts').then(({ testFirestoreConnection }) => testFirestoreConnection());
   }, []);
 
   const handleBusinessRegistered = (business: Business, sessionToken?: string) => {
@@ -141,7 +144,7 @@ export default function App() {
       />
 
       {/* Main View Router */}
-      <main className="flex-1">
+      <main className="flex-1"><React.Suspense fallback={<div role="status" className="et-wrap py-10">Loading workspace…</div>}>
         {currentView === 'home' && (
           <LandingPage
             onOpenRegister={() => setShowRegisterModal(true)}
@@ -192,14 +195,14 @@ export default function App() {
             />
           </div>
         )}
-      </main>
+      </React.Suspense></main>
 
       {/* Business Registration Modal */}
-      <BusinessRegistrationModal
+      {showRegisterModal && <React.Suspense fallback={null}><BusinessRegistrationModal
         isOpen={showRegisterModal}
         onClose={() => setShowRegisterModal(false)}
         onSuccess={handleBusinessRegistered}
-      />
+      /></React.Suspense>}
     </div>
   );
 }
