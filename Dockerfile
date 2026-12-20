@@ -3,13 +3,13 @@
 # ==========================================
 
 # Stage 1: Build & Static Assets
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
 # Install build dependencies
 COPY package*.json ./
-RUN npm ci
+RUN npm install --legacy-peer-deps
 
 # Copy source files
 COPY . .
@@ -18,7 +18,7 @@ COPY . .
 RUN npm run build
 
 # Stage 2: Production Runtime
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 
 WORKDIR /app
 
@@ -27,7 +27,7 @@ ENV PORT=3000
 
 # Install production dependencies & TypeScript runtime executor
 COPY package*.json ./
-RUN npm ci --omit=dev && npm install -g tsx@4.23.15 && npm cache clean --force
+RUN npm install --legacy-peer-deps --omit=dev && npm cache clean --force
 
 # Copy compiled frontend and complete server runtime
 COPY --from=builder /app/dist ./dist
@@ -49,4 +49,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
   CMD wget --no-verbose --tries=1 --spider http://localhost:3000/healthz || exit 1
 
-CMD ["tsx", "server.ts"]
+CMD ["npm", "start"]
